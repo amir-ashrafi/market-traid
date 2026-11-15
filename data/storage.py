@@ -1,0 +1,236 @@
+"""SQLite (WAL) persistence. Raw data stored from Stage 1 onward.
+
+External-source tables are prefixed ext_* and ALWAYS carry `source` +
+`label='external reference — NOT LBank data'` so they can never be mistaken
+for LBank data in code, logs, reports, or dashboards.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Iterable, Optional
+
+from data.models import (
+    ExtFundingPoint, ExtOIPoint, MappingRecord, MarketSnapshot,
+    OrderBookSnapshot, SymbolInfo,
+)
+
+EXTERNAL_LABEL = "external reference — NOT LBank data"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS lbank_symbols (
+    ts INTEGER, symbol TEXT PRIMARY KEY, base TEXT, price_tick REAL,
+    volume_tick REAL, min_order_volume REAL, max_order_volume REAL,
+    min_order_cost REAL, max_leverage REAL,
+    price_limit_upper REAL, price_limit_lower REAL
+);
+CREATE TABLE IF NOT EXISTS lbank_market (
+    ts INTEGER, symbol TEXT, last_price REAL, marked_price REAL,
+    underlying_price REAL, funding_rate REAL, next_fee_time_ms REAL,
+    fee_interval_s REAL, volume_24h REAL, turnover_24h REAL,
+    open_24h REAL, high_24h REAL, low_24h REAL,
+    last_time_s REAL, instrument_status TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_lbank_market_symbol_ts ON lbank_market(symbol, ts);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_lbank_market_symbol_ts ON lbank_market(symbol, ts);
+CREATE TABLE IF NOT EXISTS lbank_orderbook (
+    ts INTEGER, symbol TEXT, depth INTEGER, best_bid REAL, best_ask REAL,
+    mid REAL, imbalance REAL, payload TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_lbank_orderbook_symbol_ts ON lbank_orderbook(symbol, ts);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_lbank_orderbook_symbol_ts ON lbank_orderbook(symbol, ts);
+CREATE TABLE IF NOT EXISTS lbank_funding (
+    ts INTEGER, symbol TEXT, funding_rate REAL, next_fee_time_ms REAL,
+    fee_interval_s REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_lbank_funding_symbol_ts ON lbank_funding(symbol, ts);
+CREATE TABLE IF NOT EXISTS ext_oi (
+    ts INTEGER, exchange TEXT, symbol_ext TEXT, symbol_lbank TEXT,
+    oi REAL, oi_value REAL, interval TEXT, label TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ext_oi_symbol_ts ON ext_oi(exchange, symbol_ext, ts);
+CREATE TABLE IF NOT EXISTS ext_funding (
+    ts INTEGER, exchange TEXT, symbol_ext TEXT, symbol_lbank TEXT,
+    rate REAL, label TEXT
+);
+CREATE TABLE IF NOT EXISTS symbol_mapping (
+    created_ts INTEGER, lbank_symbol TEXT, exchange TEXT, status TEXT,
+    ext_symbol TEXT, base TEXT, multiplier REAL, price_check_pct REAL, reason TEXT
+);
+CREATE TABLE IF NOT EXISTS divergence_events (
+    ts INTEGER, symbol_lbank TEXT, exchange TEXT, pct REAL,
+    sustained_s REAL, label TEXT
+);
+CREATE TABLE IF NOT EXISTS data_quality (
+    ts INTEGER, component TEXT, metric TEXT, value REAL, detail TEXT
+);
+CREATE TABLE IF NOT EXISTS collector_health (
+    ts INTEGER, source TEXT, status TEXT, detail TEXT
+);
+"""
+
+
+class Storage:
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.path))
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # --- LBank data ---
+    def save_symbols(self, symbols: Iterable[SymbolInfo], ts: Optional[int] = None) -> None:
+        ts = ts or int(time.time() * 1000)
+        rows = [(ts, s.symbol, s.base, s.price_tick, s.volume_tick, s.min_order_volume,
+                 s.max_order_volume, s.min_order_cost, s.max_leverage,
+                 s.price_limit_upper, s.price_limit_lower) for s in symbols]
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO lbank_symbols VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+
+    def save_market(self, snaps: Iterable[MarketSnapshot]) -> tuple[int, int]:
+        """Returns (inserted, duplicates). Duplicates are rejected by the
+        UNIQUE(symbol, ts) constraint and counted, never silently dropped."""
+        rows = [(s.ts_ms, s.symbol, s.last_price, s.marked_price, s.underlying_price,
+                 s.funding_rate, s.next_fee_time_ms, s.fee_interval_s, s.volume_24h,
+                 s.turnover_24h, s.open_24h, s.high_24h, s.low_24h,
+                 s.last_time_s, s.instrument_status) for s in snaps]
+        fund_rows = [(s.ts_ms, s.symbol, s.funding_rate, s.next_fee_time_ms,
+                      s.fee_interval_s) for s in snaps if s.funding_rate is not None]
+        with self.conn:
+            before = self.conn.total_changes
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO lbank_market VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                rows)
+            market_end = self.conn.total_changes
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO lbank_funding VALUES (?,?,?,?,?)", fund_rows)
+            funding_end = self.conn.total_changes
+        inserted = market_end - before
+        duplicates = len(rows) - inserted
+        return inserted, duplicates
+
+    def save_orderbook(self, snap: OrderBookSnapshot) -> int:
+        """Returns 1 if stored, 0 if duplicate (UNIQUE(symbol, ts))."""
+        payload = json.dumps({
+            "bids": [[lv.price, lv.volume, lv.orders] for lv in snap.bids],
+            "asks": [[lv.price, lv.volume, lv.orders] for lv in snap.asks],
+        })
+        with self.conn:
+            before = self.conn.total_changes
+            self.conn.execute(
+                "INSERT OR IGNORE INTO lbank_orderbook VALUES (?,?,?,?,?,?,?,?)",
+                (snap.ts_ms, snap.symbol, snap.depth, snap.best_bid, snap.best_ask,
+                 snap.mid, snap.imbalance(snap.depth), payload))
+        return self.conn.total_changes - before
+
+    def compact_orderbook(self, before_ts_ms: int) -> int:
+        """Retention/compaction: delete order-book snapshots older than
+        before_ts_ms. Disabled by default (settings.orderbook_retention_s=0)."""
+        with self.conn:
+            before = self.conn.total_changes
+            self.conn.execute(
+                "DELETE FROM lbank_orderbook WHERE ts < ?", (before_ts_ms,))
+        return self.conn.total_changes - before
+
+    # --- external reference data (always labeled) ---
+    def save_ext_oi(self, points: Iterable[ExtOIPoint]) -> None:
+        rows = [(p.ts_ms, p.exchange, p.symbol_ext, p.symbol_lbank, p.oi,
+                 p.oi_value, p.interval, EXTERNAL_LABEL) for p in points]
+        with self.conn:
+            self.conn.executemany("INSERT INTO ext_oi VALUES (?,?,?,?,?,?,?,?)", rows)
+
+    def save_ext_funding(self, points: Iterable[ExtFundingPoint]) -> None:
+        rows = [(p.ts_ms, p.exchange, p.symbol_ext, p.symbol_lbank, p.rate,
+                 EXTERNAL_LABEL) for p in points]
+        with self.conn:
+            self.conn.executemany("INSERT INTO ext_funding VALUES (?,?,?,?,?,?)", rows)
+
+    # --- mapping / divergence / health / quality ---
+    def save_mapping(self, records: Iterable[MappingRecord], ts: Optional[int] = None) -> None:
+        ts = ts or int(time.time() * 1000)
+        rows = [(ts, r.lbank_symbol, r.exchange, r.status, r.ext_symbol, r.base,
+                 r.multiplier, r.price_check_pct, r.reason) for r in records]
+        with self.conn:
+            self.conn.executemany(
+                "INSERT INTO symbol_mapping VALUES (?,?,?,?,?,?,?,?,?)", rows)
+
+    def save_divergence(self, ts: int, symbol_lbank: str, exchange: str,
+                        pct: float, sustained_s: float) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO divergence_events VALUES (?,?,?,?,?,?)",
+                (ts, symbol_lbank, exchange, pct, sustained_s, EXTERNAL_LABEL))
+
+    def save_quality(self, component: str, metric: str, value: float,
+                     detail: str = "", ts: Optional[int] = None) -> None:
+        ts = ts or int(time.time() * 1000)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO data_quality VALUES (?,?,?,?,?)",
+                (ts, component, metric, value, detail))
+
+    def save_health(self, source: str, status: str, detail: str = "",
+                    ts: Optional[int] = None) -> None:
+        ts = ts or int(time.time() * 1000)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO collector_health VALUES (?,?,?,?)", (ts, source, status, detail))
+
+    # --- reporting queries ---
+    def mapping_coverage(self, exchange: Optional[str] = None) -> dict[str, float]:
+        if exchange:
+            rows = self.conn.execute(
+                "SELECT exchange, AVG(CASE WHEN status='mapped' THEN 1.0 ELSE 0.0 END) "
+                "FROM symbol_mapping WHERE exchange=? GROUP BY exchange",
+                (exchange,)).fetchall()
+            return dict(rows)
+        rows = self.conn.execute(
+            "SELECT exchange, AVG(CASE WHEN status='mapped' THEN 1.0 ELSE 0.0 END) "
+            "FROM symbol_mapping GROUP BY exchange").fetchall()
+        return dict(rows)
+
+    def unmapped_symbols(self, exchange: Optional[str] = None) -> list[tuple]:
+        if exchange:
+            return self.conn.execute(
+                "SELECT lbank_symbol, reason FROM symbol_mapping "
+                "WHERE status='unmapped' AND exchange=? ORDER BY lbank_symbol",
+                (exchange,)).fetchall()
+        return self.conn.execute(
+            "SELECT exchange, lbank_symbol, reason FROM symbol_mapping "
+            "WHERE status='unmapped' ORDER BY exchange, lbank_symbol").fetchall()
+
+    def data_quality_summary(self) -> list[tuple]:
+        return self.conn.execute(
+            "SELECT component, metric, COUNT(*), AVG(value), MIN(value), MAX(value) "
+            "FROM data_quality GROUP BY component, metric ORDER BY component, metric"
+        ).fetchall()
+
+    def snapshots_per_symbol(self, table: str) -> list[tuple[str, int]]:
+        assert table in ("lbank_market", "lbank_orderbook")
+        return self.conn.execute(
+            f"SELECT symbol, COUNT(*) FROM {table} GROUP BY symbol ORDER BY symbol"
+        ).fetchall()
+
+    def time_span_ms(self, table: str = "lbank_market") -> tuple[int, int] | None:
+        assert table in ("lbank_market", "lbank_orderbook")
+        row = self.conn.execute(
+            f"SELECT MIN(ts), MAX(ts) FROM {table}").fetchone()
+        if row and row[0] is not None and row[1] is not None:
+            return int(row[0]), int(row[1])
+        return None
+
+    def row_counts(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for table in ("lbank_symbols", "lbank_market", "lbank_orderbook",
+                      "lbank_funding", "ext_oi", "ext_funding", "symbol_mapping",
+                      "divergence_events", "data_quality", "collector_health"):
+            out[table] = self.conn.execute(
+                f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        return out
