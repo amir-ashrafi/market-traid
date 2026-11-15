@@ -85,6 +85,69 @@ def test_orderbook_duplicate_returns_zero():
     storage.close()
 
 
+def test_orderbook_sanity_rejects_bad_levels():
+    storage = Storage(":memory:")
+    crossed = OrderBookSnapshot(symbol="X", ts_ms=1, depth=2,
+                                bids=(OrderBookLevel(price=100.0, volume=1.0),),
+                                asks=(OrderBookLevel(price=99.0, volume=1.0),))
+    zero = OrderBookSnapshot(symbol="X", ts_ms=2, depth=2,
+                             bids=(OrderBookLevel(price=0.0, volume=1.0),),
+                             asks=(OrderBookLevel(price=1.0, volume=1.0),))
+    assert storage.save_orderbook(crossed) == -1
+    assert storage.save_orderbook(zero) == -1
+    assert storage.row_counts()["lbank_orderbook"] == 0
+    storage.close()
+
+
+def test_legacy_null_book_rows_marked_invalid_kept(tmp_path):
+    """The 5823 legacy NULL-best_bid rows must be flagged is_valid=0 and
+    KEPT (never deleted); analysis queries use is_valid=1 only."""
+    import sqlite3
+
+    db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE lbank_orderbook (ts INTEGER, symbol TEXT, "
+                 "depth INTEGER, best_bid REAL, best_ask REAL, mid REAL, "
+                 "imbalance REAL, payload TEXT)")
+    conn.execute("INSERT INTO lbank_orderbook VALUES "
+                 "(1000,'BTCUSDT',10,NULL,NULL,NULL,NULL,'{\"bids\": [], \"asks\": []}')")
+    conn.commit()
+    conn.close()
+    storage = Storage(db)
+    assert storage.orderbook_validity() == {"total": 1, "valid": 0, "invalid": 1}
+    # valid-only analysis sees nothing from the invalid row
+    assert storage.snapshots_per_symbol("lbank_orderbook") == []
+    storage.close()
+
+
+def test_valid_rows_marked_is_valid_1(tmp_path):
+    db = tmp_path / "valid.db"
+    storage = Storage(db)
+    storage.save_orderbook(book("X", 1_000))
+    row = storage.conn.execute(
+        "SELECT is_valid FROM lbank_orderbook").fetchone()
+    assert row[0] == 1
+    storage.close()
+
+
+def test_report_flags_invalid_books_and_pauses(tmp_path):
+    db = tmp_path / "inv.db"
+    storage = Storage(db)
+    storage.save_market([snap("X", 0)])
+    storage.save_orderbook(book("X", 1_000))
+    storage.conn.execute(
+        "INSERT INTO lbank_orderbook VALUES (2000,'X',10,NULL,NULL,NULL,"
+        "NULL,'{}',0)")  # simulate a legacy invalid row
+    storage.conn.commit()
+    storage.save_quality("lbank.orderbook", "empty_payload", 1, detail="X")
+    storage.save_health("lbank.orderbook", "paused", "5 consecutive")
+    storage.close()
+    text = report_module.report(db, settings=Settings())
+    assert "valid=1" in text and "invalid=1" in text
+    assert "empty books skipped" in text
+    assert "BOOK LOOP PAUSED 1x" in text
+
+
 # ---------- retention / compaction ----------
 
 def test_compaction_deletes_old_rows():
@@ -160,9 +223,10 @@ def test_collector_records_market_duplicates(tmp_path):
 def test_report_includes_new_sections(tmp_path):
     db = tmp_path / "r.db"
     storage = Storage(db)
-    # 25s gap on X (10k->30k); far-future row on Y -> span >= 1h for growth/day
+    # 45s gap on X (10k->55k; threshold = 3x10s = 30s); far-future row on Y
+    # -> span >= 1h for growth/day
     storage.save_market([snap("X", 0), snap("X", 5_000),
-                         snap("X", 30_000), snap("Y", 32_000_000)])
+                         snap("X", 55_000), snap("Y", 32_000_000)])
     storage.save_orderbook(book("X", 0))
     storage.save_health("lbank.cycle", "ok", "heartbeat")
     storage.save_health("lbank.cycle", "error", "boom")
@@ -171,7 +235,7 @@ def test_report_includes_new_sections(tmp_path):
     text = report_module.report(db, settings=Settings())
     assert "DB file:" in text
     assert "uptime: 33.3%" in text
-    assert "X: 1 gaps, 25s total" in text
+    assert "X: 1 gaps, 50s total" in text
     assert "boom" in text  # failed cycles listed with error type
     assert "duplicates, rate" in text
     assert "Snapshots per symbol" in text

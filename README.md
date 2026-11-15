@@ -32,24 +32,31 @@ cp .env.example .env   # optional; defaults are safe (external disabled)
 The 2.4h live run showed a single sequential cycle starved the marketData
 cadence (~33s effective). The collector now runs two independent loops:
 
-- **marketData loop**: one bulk request every `MARKET_INTERVAL_S` (5s) for all
+- **marketData loop**: one bulk request every `MARKET_INTERVAL_S` (10s) for all
   symbols — price/volume/funding refresh stays fast.
 - **order-book loop**: round-robin over the top-`DEEP_BOOK_SYMBOLS` symbols by
   24h turnover, paced by the same global 1 req/s limiter, so total request
   rate never exceeds the mandated cap. Per-symbol book cadence ≈
-  `deep_book_symbols / (rate − market bulk share)` ≈ **25s** at defaults
-  (20 symbols, 1 req/s, 5s market interval).
+  `deep_book_symbols / (rate − market bulk share)` ≈ **22s** at defaults
+  (20 symbols, 1 req/s, 10s market interval).
+- **Order-book validity**: empty or crossed books are NEVER stored; empty
+  books are counted (`empty_payload`) and after 5 consecutive the book loop
+  pauses (`BOOK_PAUSE_S`, 5 min) and the pause is flagged in `report.py`.
+  Legacy rows from the first live run (5823 NULL-best_bid rows caused by an
+  invented fixture) are kept but flagged `is_valid=0` and excluded from all
+  analysis.
 
 ## Order-book resolution limit (read before using pump/dump signals)
 
 At the mandated 1 req/s sequential pacing with `DEEP_BOOK_SYMBOLS=20`, each
-deep-book symbol is refreshed roughly once per **~25 seconds** (see decoupled
+deep-book symbol is refreshed roughly once per **~22 seconds** (see decoupled
 loops above). Consequences:
 
 - Order-book imbalance / wall detection **lags fast moves**; a pump that
-  completes in <20 s may never show a coherent book state.
-- Price/volume/funding for ALL symbols refresh every loop cycle (~5 s) via one
-  `marketData` request, so price-level detection is much faster than book-level.
+  completes in <22 s may never show a coherent book state.
+- Price/volume/funding for ALL symbols refresh every market cycle (~10 s) via
+  one `marketData` request, so price-level detection is much faster than
+  book-level.
 - LBank's futures WebSocket is undocumented/token-gated (see
   `docs/STAGE0_1_REPORT.md`), so this is a REST-pacing constraint, not an
   implementation choice. Treat book-based confirmations as secondary to
@@ -58,11 +65,11 @@ loops above). Consequences:
 ## Data-quality features (Stage 1)
 
 - Gap detection per symbol with **per-table expected intervals** — market:
-  `GAP_MULTIPLIER x MARKET_INTERVAL_S` (default 3x5s = 15s); orderbook:
-  `GAP_MULTIPLIER x (deep_book_symbols / request rate)` (default 3x~20s =
-  ~60s) — stored in `data_quality` and summarized in `report.py` (total,
+  `GAP_MULTIPLIER x MARKET_INTERVAL_S` (default 3x10s = 30s); orderbook:
+  `GAP_MULTIPLIER x (deep_book_symbols / request rate)` (default 3x~22s =
+  ~66s) — stored in `data_quality` and summarized in `report.py` (total,
   worst 10 symbols by total gap time, longest, cause split routine /
-  downtime / error-overlap).
+  downtime / error-overlap). Orderbook gaps use valid rows only.
 - Duplicate protection: `UNIQUE(symbol, ts)` on market/orderbook/funding rows;
   rejected duplicates are counted and their rate reported.
 - Uptime % from per-cycle heartbeats; failed cycles listed with timestamps

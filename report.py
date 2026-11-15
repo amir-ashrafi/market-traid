@@ -105,9 +105,12 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
                   f"{s.gap_multiplier}x expected):"]
         for table in ("lbank_market", "lbank_orderbook"):
             expected = expected_interval_s(table, s)
-            gaps = detect_gaps(storage.conn, table, expected, s.gap_multiplier)
+            valid_only = table == "lbank_orderbook"
+            gaps = detect_gaps(storage.conn, table, expected, s.gap_multiplier,
+                               valid_only=valid_only)
             lines.append(f"  [{table}] expected interval ~{expected:.0f}s, "
-                         f"threshold {expected * s.gap_multiplier:.0f}s")
+                         f"threshold {expected * s.gap_multiplier:.0f}s"
+                         + (", valid rows only" if valid_only else ""))
             if not gaps:
                 lines.append("    (no gaps)")
                 continue
@@ -135,6 +138,43 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
             total_rows = counts.get(table, 0)
             rate_dup = dup / total_rows if total_rows else 0.0
             lines.append(f"  {table}: {dup} duplicates, rate {rate_dup:.2%}")
+
+        # --- order-book validity (legacy NULL-book bug) ---
+        lines += ["", "Order-book validity (invalid rows are KEPT, never "
+                  "deleted; analysis uses is_valid=1 only):"]
+        validity = storage.orderbook_validity()
+        if validity["total"] == 0:
+            lines.append("  (no order-book rows)")
+        else:
+            lines.append(f"  total={validity['total']}  "
+                         f"valid={validity['valid']}  "
+                         f"invalid={validity['invalid']}")
+        empty_rows = storage.conn.execute(
+            "SELECT COUNT(*), MAX(value) FROM data_quality "
+            "WHERE component='lbank.orderbook' AND metric='empty_payload'"
+        ).fetchone()
+        consec = storage.conn.execute(
+            "SELECT MAX(value) FROM data_quality "
+            "WHERE component='lbank.orderbook' AND metric='consecutive_empty'"
+        ).fetchone()
+        if empty_rows and empty_rows[0]:
+            lines.append(f"  empty books skipped (not stored): {empty_rows[0]}"
+                         f"  (max consecutive: {int(consec[0]) if consec[0] else 0})")
+        invalid_rows = storage.conn.execute(
+            "SELECT COUNT(*) FROM data_quality "
+            "WHERE component='lbank.orderbook' AND metric='invalid_book'"
+        ).fetchone()
+        if invalid_rows and invalid_rows[0]:
+            lines.append(f"  sanity-rejected books (not stored): {invalid_rows[0]}")
+        paused = storage.conn.execute(
+            "SELECT COUNT(*), MAX(ts) FROM collector_health "
+            "WHERE source='lbank.orderbook' AND status='paused'"
+        ).fetchone()
+        if paused and paused[0]:
+            lines.append(f"  ** BOOK LOOP PAUSED {paused[0]}x "
+                         f"(last ts={paused[1]}) — 5+ consecutive empty/invalid "
+                         f"books; investigate response shape before trusting "
+                         f"book analysis **")
 
         # --- snapshots per symbol with category tags ---
         for table in ("lbank_market", "lbank_orderbook"):

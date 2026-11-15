@@ -39,17 +39,20 @@ def expected_interval_s(table: str, settings) -> float:
 
 
 def detect_gaps(conn, table: str, expected_interval_s: float,
-                multiplier: int = 3) -> list[Gap]:
-    """Returns detected gaps, oldest first. Uses SQL window functions."""
+                multiplier: int = 3, valid_only: bool = False) -> list[Gap]:
+    """Returns detected gaps, oldest first. Uses SQL window functions.
+    valid_only=True restricts analysis to is_valid=1 rows (used for
+    lbank_orderbook since legacy invalid rows are kept, not deleted)."""
     if table not in GAP_TABLES:
         raise ValueError(f"table must be one of {GAP_TABLES}")
     cutoff_ms = int(expected_interval_s * multiplier * 1000)
+    where = "WHERE is_valid=1" if valid_only else ""
     rows = conn.execute(
         f"""
         SELECT symbol, (ts - prev_ts) AS gap_ms, prev_ts, ts FROM (
             SELECT symbol, ts,
                    LAG(ts) OVER (PARTITION BY symbol ORDER BY ts) AS prev_ts
-            FROM {table}
+            FROM {table} {where}
         )
         WHERE prev_ts IS NOT NULL AND (ts - prev_ts) > ?
         ORDER BY symbol, ts
@@ -64,9 +67,9 @@ def detect_gaps(conn, table: str, expected_interval_s: float,
 
 
 def summarize_gaps(conn, table: str, expected_interval_s: float,
-                   multiplier: int = 3) -> dict[str, float]:
+                   multiplier: int = 3, valid_only: bool = False) -> dict[str, float]:
     """Compact per-cycle summary: gap count and worst gap (seconds)."""
-    gaps = detect_gaps(conn, table, expected_interval_s, multiplier)
+    gaps = detect_gaps(conn, table, expected_interval_s, multiplier, valid_only)
     worst = max((g.gap_s for g in gaps), default=0.0)
     return {"count": float(len(gaps)), "worst_gap_s": worst}
 

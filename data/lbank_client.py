@@ -66,11 +66,18 @@ def parse_market(raw: dict, ts_ms: int) -> MarketSnapshot:
 
 
 def parse_orderbook(symbol: str, raw: dict, depth: int, ts_ms: int) -> OrderBookSnapshot:
-    """Defensive parsing. The official doc shows {asks, bids, symbol} at top
-    level, but live responses may wrap the payload in "data" or use list-form
-    levels [price, volume]. Unrecognized/empty shapes parse to an EMPTY book;
-    the collector records an 'empty_payload' quality metric so drift is visible
-    instead of silently pretending we have depth data."""
+    """Parse the REAL marketOrder response (owner-provided raw sample, Nov 15
+    2026): payload lives under "data" as
+    {"symbol": "BTCUSDT", "asks": [{"volume": "17.1036", "price": "64719.9",
+    "orders": "1"}, ...], "bids": [...]}, string numbers, asks ascending,
+    bids descending, wrapped in the {"error_code":0,"msg":...,"success":true}
+    envelope.
+
+    The PREVIOUS fixture was invented (top-level {asks, bids}, numeric
+    values, no envelope) — root cause of 5823 NULL-best_bid rows. The real
+    shape is now the primary path; legacy/list tolerances remain only for
+    forward compatibility and any unrecognized/empty shape parses to an
+    EMPTY book (the collector never stores empty books)."""
 
     def as_level(lv: Any) -> Optional[OrderBookLevel]:
         if isinstance(lv, dict):

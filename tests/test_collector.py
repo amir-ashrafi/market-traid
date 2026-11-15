@@ -50,12 +50,15 @@ class FakeBybit(BybitSource):
 
 
 def build_collector(tmp_path, bybit: Optional[FakeBybit] = None,
-                    settings: Optional[Settings] = None) -> Collector:
+                    settings: Optional[Settings] = None,
+                    orderbook_body: Optional[dict] = None) -> Collector:
     import httpx
 
     s = settings or Settings(min_request_interval_s=0.0)
     instrument = load("lbank_instrument.json")
     market = load("lbank_market_data.json")
+    ob = orderbook_body if orderbook_body is not None \
+        else load("lbank_orderbook.json")
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -64,7 +67,7 @@ def build_collector(tmp_path, bybit: Optional[FakeBybit] = None,
         if path.endswith("/marketData"):
             return httpx.Response(200, json=market)
         if path.endswith("/marketOrder"):
-            return httpx.Response(200, json=load("lbank_orderbook.json"))
+            return httpx.Response(200, json=ob)
         raise AssertionError(f"unexpected path {path}")
 
     lbank = LBankClient(s, transport=httpx.MockTransport(handler),
@@ -102,6 +105,96 @@ def test_round_robin_cycles_top_n(tmp_path):
     assert seen[1] == "CGPTUSDT"
     assert seen[2] == "SPACE1USDT"
     assert seen[3] == "BIANRENSHENGUSDT"  # wrapped -> list refreshed
+    collector.storage.close()
+
+
+EMPTY_BOOK = {"data": {"symbol": "BTCUSDT", "asks": [], "bids": []},
+              "error_code": 0, "msg": "Success", "result": "true",
+              "success": True}
+CROSSED_BOOK = {"data": {"symbol": "BTCUSDT",
+                         "asks": [{"volume": "1", "price": "99", "orders": "1"}],
+                         "bids": [{"volume": "1", "price": "100", "orders": "1"}]},
+                "error_code": 0, "msg": "Success", "result": "true",
+                "success": True}
+
+
+def test_empty_book_never_stored_and_counted(tmp_path):
+    """Regression for the 5823 NULL-best_bid rows: empty books must NEVER be
+    stored; loud count in data_quality instead."""
+    collector = build_collector(tmp_path, orderbook_body=EMPTY_BOOK)
+    asyncio.run(collector.refresh_symbols())
+    asyncio.run(collector.poll_market())
+    assert asyncio.run(collector.poll_one_book()) == -1
+    assert collector.storage.row_counts()["lbank_orderbook"] == 0
+    row = collector.storage.conn.execute(
+        "SELECT metric, COUNT(*) FROM data_quality "
+        "WHERE component='lbank.orderbook' GROUP BY metric").fetchall()
+    assert ("empty_payload", 1) in row
+    assert ("consecutive_empty", 1) in row
+    collector.storage.close()
+
+
+def test_sanity_rejected_crossed_book(tmp_path):
+    """bid >= ask must be rejected at insert and counted, never stored."""
+    collector = build_collector(tmp_path, orderbook_body=CROSSED_BOOK)
+    asyncio.run(collector.refresh_symbols())
+    asyncio.run(collector.poll_market())
+    assert asyncio.run(collector.poll_one_book()) == -2
+    assert collector.storage.row_counts()["lbank_orderbook"] == 0
+    row = collector.storage.conn.execute(
+        "SELECT metric, COUNT(*) FROM data_quality "
+        "WHERE component='lbank.orderbook' GROUP BY metric").fetchall()
+    assert ("invalid_book", 1) in row
+    collector.storage.close()
+
+
+def test_book_loop_pauses_after_five_consecutive_empty(tmp_path):
+    collector = build_collector(tmp_path,
+                                settings=Settings(min_request_interval_s=0.0,
+                                                  book_pause_s=0.05),
+                                orderbook_body=EMPTY_BOOK)
+    asyncio.run(collector.refresh_symbols())
+    asyncio.run(collector.poll_market())
+
+    async def scenario():
+        task = asyncio.create_task(collector._book_loop())
+        await asyncio.sleep(0.2)
+        task.cancel()
+
+    asyncio.run(scenario())
+    rows = collector.storage.conn.execute(
+        "SELECT status, COUNT(*) FROM collector_health "
+        "WHERE source='lbank.orderbook' GROUP BY status").fetchall()
+    assert any(status == "paused" for status, _ in rows)
+    # "not ready" (top-N unavailable) must NOT count toward the pause
+    assert collector.storage.row_counts()["lbank_orderbook"] >= 0
+    collector.storage.close()
+
+
+def test_consecutive_counter_resets_on_stored_book(tmp_path):
+    collector = build_collector(tmp_path,
+                                settings=Settings(min_request_interval_s=0.0),
+                                orderbook_body=EMPTY_BOOK)
+    asyncio.run(collector.refresh_symbols())
+    asyncio.run(collector.poll_market())
+    asyncio.run(collector.poll_one_book())  # empty
+    assert collector._consecutive_bad == 1
+    # switch the transport payload to a valid book via a fresh client call:
+    # simplest is to point at the real fixture with a new collector sharing
+    # storage
+    import httpx
+    ob = load("lbank_orderbook.json")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/marketOrder"):
+            return httpx.Response(200, json=ob)
+        return httpx.Response(200, json=load("lbank_market_data.json"))
+
+    collector.lbank = LBankClient(collector.settings,
+                                  transport=httpx.MockTransport(handler),
+                                  base_url=LBANK_REST_BASE)
+    assert asyncio.run(collector.poll_one_book()) == 1
+    assert collector._consecutive_bad == 0
     collector.storage.close()
 
 

@@ -116,9 +116,11 @@ class Settings:
     # (1 - 1/(market_interval_s * rate)) of the budget and per-symbol cadence
     # is ~= deep_book_symbols / (rate - 1/market_interval_s).
     market_interval_s: float = field(
-        default_factory=lambda: _env_float("MARKET_INTERVAL_S", 5.0)
+        default_factory=lambda: _env_float("MARKET_INTERVAL_S", 10.0)
     )
     gap_multiplier: int = field(default_factory=lambda: _env_int("GAP_MULTIPLIER", 3))
+    # book loop pauses this long after 5 consecutive empty/invalid books
+    book_pause_s: float = field(default_factory=lambda: _env_float("BOOK_PAUSE_S", 300.0))
     orderbook_retention_s: float = field(
         default_factory=lambda: _env_float("ORDERBOOK_RETENTION_S", 0.0)
     )  # 0 = raw-delete retention OFF

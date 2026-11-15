@@ -37,7 +37,7 @@ CREATE INDEX IF NOT EXISTS idx_lbank_market_symbol_ts ON lbank_market(symbol, ts
 CREATE UNIQUE INDEX IF NOT EXISTS ux_lbank_market_symbol_ts ON lbank_market(symbol, ts);
 CREATE TABLE IF NOT EXISTS lbank_orderbook (
     ts INTEGER, symbol TEXT, depth INTEGER, best_bid REAL, best_ask REAL,
-    mid REAL, imbalance REAL, payload TEXT
+    mid REAL, imbalance REAL, payload TEXT, is_valid INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_lbank_orderbook_symbol_ts ON lbank_orderbook(symbol, ts);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_lbank_orderbook_symbol_ts ON lbank_orderbook(symbol, ts);
@@ -79,7 +79,23 @@ class Storage:
         self.conn = sqlite3.connect(str(self.path))
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        self._migrate_orderbook_is_valid()
         self.conn.commit()
+
+    def _migrate_orderbook_is_valid(self) -> None:
+        """One-time migration for DBs created before the order-book parsing
+        bug was found: add is_valid and mark legacy rows with NULL/sane-check
+        violations as invalid (is_valid=0). Rows are NEVER deleted."""
+        cols = [r[1] for r in self.conn.execute(
+            "PRAGMA table_info(lbank_orderbook)").fetchall()]
+        if "is_valid" not in cols:
+            self.conn.execute(
+                "ALTER TABLE lbank_orderbook "
+                "ADD COLUMN is_valid INTEGER NOT NULL DEFAULT 1")
+        self.conn.execute(
+            "UPDATE lbank_orderbook SET is_valid=0 "
+            "WHERE best_bid IS NULL OR best_ask IS NULL OR best_bid<=0 "
+            "OR best_ask<=0 OR best_bid>=best_ask")
 
     def close(self) -> None:
         self.conn.close()
@@ -117,7 +133,12 @@ class Storage:
         return inserted, duplicates
 
     def save_orderbook(self, snap: OrderBookSnapshot) -> int:
-        """Returns 1 if stored, 0 if duplicate (UNIQUE(symbol, ts))."""
+        """Returns 1 stored, 0 duplicate (UNIQUE(symbol, ts)), -1 sanity
+        rejected (best_bid/best_ask missing, <=0, or bid >= ask — never
+        stored, counted by the caller as data_quality)."""
+        bid, ask = snap.best_bid, snap.best_ask
+        if (bid is None or ask is None or bid <= 0 or ask <= 0 or bid >= ask):
+            return -1
         payload = json.dumps({
             "bids": [[lv.price, lv.volume, lv.orders] for lv in snap.bids],
             "asks": [[lv.price, lv.volume, lv.orders] for lv in snap.asks],
@@ -125,10 +146,20 @@ class Storage:
         with self.conn:
             before = self.conn.total_changes
             self.conn.execute(
-                "INSERT OR IGNORE INTO lbank_orderbook VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO lbank_orderbook "
+                "(ts, symbol, depth, best_bid, best_ask, mid, imbalance, "
+                " payload, is_valid) VALUES (?,?,?,?,?,?,?,?,1)",
                 (snap.ts_ms, snap.symbol, snap.depth, snap.best_bid, snap.best_ask,
                  snap.mid, snap.imbalance(snap.depth), payload))
         return self.conn.total_changes - before
+
+    def orderbook_validity(self) -> dict[str, int]:
+        """Row split for the legacy invalid-book migration: rows are kept,
+        never deleted; analysis must use is_valid=1 only."""
+        total, valid = self.conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(is_valid),0) "
+            "FROM lbank_orderbook").fetchone()
+        return {"total": total, "valid": valid, "invalid": total - valid}
 
     def compact_orderbook(self, before_ts_ms: int) -> int:
         """Retention/compaction: delete order-book snapshots older than
@@ -247,8 +278,10 @@ class Storage:
 
     def snapshots_per_symbol(self, table: str) -> list[tuple[str, int]]:
         assert table in ("lbank_market", "lbank_orderbook")
+        where = "WHERE is_valid=1" if table == "lbank_orderbook" else ""
         return self.conn.execute(
-            f"SELECT symbol, COUNT(*) FROM {table} GROUP BY symbol ORDER BY symbol"
+            f"SELECT symbol, COUNT(*) FROM {table} {where} "
+            "GROUP BY symbol ORDER BY symbol"
         ).fetchall()
 
     def time_span_ms(self, table: str = "lbank_market") -> tuple[int, int] | None:

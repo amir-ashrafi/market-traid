@@ -69,6 +69,8 @@ class Collector:
         # round-robin state for the order-book loop
         self._book_symbols: list[str] = []
         self._rr_index = 0
+        # consecutive empty/sanity-rejected books (pause circuit at 5)
+        self._consecutive_bad = 0
 
     # ---------- LBank ----------
     async def refresh_symbols(self) -> None:
@@ -102,12 +104,20 @@ class Collector:
         self._rr_index = 0
 
     async def poll_one_book(self) -> int:
-        """One round-robin order-book request. Returns 1 if stored, 0 if
-        skipped/failed. The global client limiter paces this at <=1 req/s."""
+        """One round-robin order-book request. The global client limiter
+        paces this at <=1 req/s. Return codes:
+          1  stored
+          0  duplicate (UNIQUE(symbol, ts))
+         -1  EMPTY book -> NEVER stored (bug of the first live run): loud
+             log + data_quality 'empty_payload'; counts toward the pause
+             circuit in _book_loop.
+         -2  sanity-rejected (bid/ask missing or bid >= ask) -> not stored,
+             counted as 'invalid_book', also counts toward the pause.
+         -3  not ready yet (top-N list unavailable) — never counted."""
         if not self._book_symbols or self._rr_index >= len(self._book_symbols):
             self._refresh_book_symbols()
         if not self._book_symbols:
-            return 0
+            return -3  # not ready (no market rows yet) — NOT a failure
         symbol = self._book_symbols[self._rr_index % len(self._book_symbols)]
         self._rr_index += 1
         ts_ms = int(time.time() * 1000)
@@ -119,14 +129,33 @@ class Collector:
             self.storage.save_health("lbank.orderbook", "error",
                                      f"{symbol}: {fmt_exc(exc)}")
             return 0
-        stored = self.storage.save_orderbook(snap)
-        if not stored:
-            self.storage.save_quality("duplicates", "lbank_orderbook", 1,
-                                      detail="rejected by UNIQUE(symbol, ts)")
         if not snap.bids and not snap.asks:
-            # Real response shape may differ from docs; make drift visible.
+            # NEVER store an empty book (the first live run stored 5823 of
+            # them because the fixture was invented). Loud error + counter;
+            # after 5 consecutive, _book_loop pauses.
+            log.error("EMPTY order book for %s at ts=%s — response shape "
+                      "drift or dead endpoint; NOT storing", symbol, ts_ms)
             self.storage.save_quality("lbank.orderbook", "empty_payload", 1,
                                       detail=symbol)
+            self._consecutive_bad += 1
+            self.storage.save_quality("lbank.orderbook", "consecutive_empty",
+                                      self._consecutive_bad, detail=symbol)
+            return -1
+        stored = self.storage.save_orderbook(snap)
+        if stored == 0:
+            self.storage.save_quality("duplicates", "lbank_orderbook", 1,
+                                      detail="rejected by UNIQUE(symbol, ts)")
+        elif stored == -1:
+            log.error("SANITY-REJECTED order book for %s at ts=%s "
+                      "(best_bid/best_ask missing or bid >= ask); NOT storing",
+                      symbol, ts_ms)
+            self.storage.save_quality("lbank.orderbook", "invalid_book", 1,
+                                      detail=symbol)
+            self._consecutive_bad += 1
+            self.storage.save_quality("lbank.orderbook", "consecutive_empty",
+                                      self._consecutive_bad, detail=symbol)
+            return -2
+        self._consecutive_bad = 0
         return stored
 
     # ---------- mapping / external ----------
@@ -254,8 +283,10 @@ class Collector:
         from data.quality import duplicates_in_table, expected_interval_s, summarize_gaps
         for table in ("lbank_market", "lbank_orderbook"):
             expected = expected_interval_s(table, self.settings)
+            valid_only = table == "lbank_orderbook"
             summary = summarize_gaps(self.storage.conn, table, expected,
-                                     self.settings.gap_multiplier)
+                                     self.settings.gap_multiplier,
+                                     valid_only=valid_only)
             if summary["count"] > 0:
                 self.storage.save_quality("gaps", f"{table}_count", summary["count"])
                 self.storage.save_quality("gaps", f"{table}_worst_s",
@@ -291,11 +322,32 @@ class Collector:
 
     async def _book_loop(self) -> None:
         # pacing is enforced by the shared global limiter inside LBankClient
+        consecutive_bad = 0
         while True:
             try:
-                await self.poll_one_book()
+                code = await self.poll_one_book()
             except Exception as exc:  # noqa: BLE001
                 log.error("book loop failed: %s", fmt_exc(exc))
+                code = 0
+            if code == 1:
+                consecutive_bad = 0
+            elif code == -3:  # top-N not ready; wait for the market loop
+                await asyncio.sleep(0.05)
+                continue
+            else:
+                consecutive_bad += 1
+                if consecutive_bad >= 5:
+                    pause = self.settings.book_pause_s
+                    log.error("book loop PAUSED %.0fs after %d consecutive "
+                              "empty/invalid books (flagged in report.py)",
+                              pause, consecutive_bad)
+                    self.storage.save_health(
+                        "lbank.orderbook", "paused",
+                        f"{consecutive_bad} consecutive empty/invalid books; "
+                        f"paused {pause:.0f}s")
+                    await asyncio.sleep(pause)
+                    consecutive_bad = 0
+                    continue
             await asyncio.sleep(0.01)
 
     async def run_forever(self) -> None:

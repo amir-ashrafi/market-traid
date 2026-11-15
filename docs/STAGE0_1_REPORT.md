@@ -97,11 +97,16 @@ when external data is fresh, and degrades to `core` on simulated 403s.
 
 ## Open questions for the owner
 
-0. **Known open bug from the live run:** every stored order-book payload was
-   empty (`{"bids": [], "asks": []}`) — the real `marketOrder` response shape
-   differs from the doc. `parse_orderbook` is now defensive and the collector
-   records an `empty_payload` quality metric; the true shape must be verified
-   on the first authorized live run before Stage 2 book-based signals.
+0. **Order-book parsing bug (FIXED Nov 15 2026):** all 5823 stored order-book
+   rows from the live run were empty (NULL best_bid/best_ask) because the
+   `marketOrder` fixture was invented, not real. Root cause + fix: fixture
+   replaced with the owner-provided REAL raw response (payload under "data",
+   dict levels with string numbers, envelope `{error_code,msg,result,success}`);
+   empty/crossed books are never stored (counted instead, book loop pauses
+   after 5 consecutive); insert-time sanity check (bid>0, ask>0, bid<ask);
+   legacy rows flagged `is_valid=0` (kept, never deleted, excluded from
+   analysis). Real-response raws for instrument/marketData/getTime still
+   needed to close the fixture audit (see fixtures/FIXTURES.md).
 1. First live data run (`main.py --once`) needs your authorization; rate-limit
    calibration will be measured then (gently, per rules).
 2. Confirm order-book depth parameter upper bound at that time (one-off check).
