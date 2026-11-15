@@ -1,10 +1,16 @@
-"""Sequential data collector for Stage 0/1.
+"""Data collector for Stage 0/1 with DECOUPLED loops (post-live-run fix).
 
-Design constraints (owner-mandated):
-- 1 req/s sequential pacing (settings.min_request_interval_s).
-- Backoff with jitter on 403/429/5xx; circuit breaker: 3 consecutive 403s
-  -> pause that source 5 min (settings).
-- External layer optional; any failure degrades gracefully to core mode.
+Live-run finding (2.4h, 270 cycles): sequential book polls starved the
+marketData cadence (~33s effective). New design:
+
+- marketData loop: ONE bulk request every settings.market_interval_s (~5s),
+  all symbols.
+- order-book loop: independent task, round-robin over top-N by 24h turnover,
+  paced by the SAME global limiter (LBankClient._req_lock +
+  min_request_interval_s=1s), so total requests stay sequential and
+  conservative. Per-symbol book cadence ~= N / (rate - 1/market_interval_s)
+  (e.g. N=20, rate=1/s -> ~25s/symbol).
+- external layer optional, degrades gracefully to core mode.
 - All external outputs are "external reference — NOT LBank data".
 - No live calls at import time or in tests; run via main.py only.
 """
@@ -16,7 +22,7 @@ import time
 from typing import Optional
 
 from config.settings import Settings, get_settings
-from data.external.base import EXTERNAL_LABEL, RetryPolicy
+from data.external.base import EXTERNAL_LABEL
 from data.external.binance import AdapterDriftError as BinanceDrift
 from data.external.binance import BinanceSource
 from data.external.bybit import AdapterDriftError as BybitDrift
@@ -28,6 +34,11 @@ from data.models import ExtFundingPoint, ExtOIPoint, MappingRecord, SymbolInfo
 from data.storage import Storage
 
 log = logging.getLogger("collector")
+
+
+def fmt_exc(exc: BaseException) -> str:
+    """Never log a bare '' for an exception: always include the type name."""
+    return f"{type(exc).__name__}: {exc}"
 
 
 class Collector:
@@ -44,7 +55,6 @@ class Collector:
         self.lbank = lbank
         self.bybit = bybit
         self.binance = binance
-        self.lbank_retry = RetryPolicy(settings, "lbank")
         self.mapper = SymbolMapper(settings)
         self.divergence = DivergenceTracker(
             settings.divergence_threshold, settings.divergence_sustain_s)
@@ -56,6 +66,9 @@ class Collector:
             self.ext_sources[bybit.name] = bybit
         if binance:
             self.ext_sources[binance.name] = binance
+        # round-robin state for the order-book loop
+        self._book_symbols: list[str] = []
+        self._rr_index = 0
 
     # ---------- LBank ----------
     async def refresh_symbols(self) -> None:
@@ -78,31 +91,43 @@ class Collector:
                  inserted, duplicates, stale)
         return inserted
 
-    async def poll_deep_books(self) -> int:
-        """Order-book polling only for top-N symbols by 24h turnover."""
+    # ---------- order-book loop (one symbol per request, round-robin) ----------
+    def _refresh_book_symbols(self) -> None:
         rows = self.storage.conn.execute(
             "SELECT symbol FROM lbank_market "
             "WHERE ts=(SELECT MAX(ts) FROM lbank_market) "
             "ORDER BY turnover_24h DESC LIMIT ?", (self.settings.deep_book_symbols,)
         ).fetchall()
+        self._book_symbols = [r[0] for r in rows]
+        self._rr_index = 0
+
+    async def poll_one_book(self) -> int:
+        """One round-robin order-book request. Returns 1 if stored, 0 if
+        skipped/failed. The global client limiter paces this at <=1 req/s."""
+        if not self._book_symbols or self._rr_index >= len(self._book_symbols):
+            self._refresh_book_symbols()
+        if not self._book_symbols:
+            return 0
+        symbol = self._book_symbols[self._rr_index % len(self._book_symbols)]
+        self._rr_index += 1
         ts_ms = int(time.time() * 1000)
-        n = 0
-        dups = 0
-        for (symbol,) in rows:
-            try:
-                snap = await self.lbank.fetch_orderbook(
-                    symbol, self.settings.orderbook_depth, ts_ms)
-            except Exception as exc:  # degrade + log, never crash the loop
-                log.warning("orderbook %s failed: %s", symbol, exc)
-                self.storage.save_health("lbank.orderbook", "error", f"{symbol}: {exc}")
-                continue
-            dups += 1 - self.storage.save_orderbook(snap)
-            n += 1
-        if dups:
-            self.storage.save_quality("duplicates", "lbank_orderbook", dups,
+        try:
+            snap = await self.lbank.fetch_orderbook(
+                symbol, self.settings.orderbook_depth, ts_ms)
+        except Exception as exc:  # degrade + log, never crash the loop
+            log.warning("orderbook %s failed: %s", symbol, fmt_exc(exc))
+            self.storage.save_health("lbank.orderbook", "error",
+                                     f"{symbol}: {fmt_exc(exc)}")
+            return 0
+        stored = self.storage.save_orderbook(snap)
+        if not stored:
+            self.storage.save_quality("duplicates", "lbank_orderbook", 1,
                                       detail="rejected by UNIQUE(symbol, ts)")
-        self.storage.save_quality("lbank.orderbook", "polled", n)
-        return n
+        if not snap.bids and not snap.asks:
+            # Real response shape may differ from docs; make drift visible.
+            self.storage.save_quality("lbank.orderbook", "empty_payload", 1,
+                                      detail=symbol)
+        return stored
 
     # ---------- mapping / external ----------
     def build_mapping(
@@ -142,8 +167,8 @@ class Collector:
                 self.storage.save_health(name, "schema_drift", str(drift)[:400])
                 continue
             except Exception as exc:  # noqa: BLE001 - graceful degradation
-                log.warning("external %s failed: %s -> core mode", name, exc)
-                self.storage.save_health(name, "degraded", str(exc)[:400])
+                log.warning("external %s failed: %s -> core mode", name, fmt_exc(exc))
+                self.storage.save_health(name, "degraded", fmt_exc(exc)[:400])
                 continue
             self._store_external(name, oi_map, fund_map)
             self._divergence_check(name, price_map)
@@ -195,7 +220,6 @@ class Collector:
                     event.pct, event.sustained_s)
 
     def _find_record(self, exchange: str, ext_symbol: str) -> Optional[MappingRecord]:
-        # mapping key is lbank_symbol; find by ext_symbol
         for rec in self.mapping.values():
             if rec.exchange == exchange and rec.ext_symbol == ext_symbol:
                 return rec
@@ -207,53 +231,76 @@ class Collector:
             self.storage.save_health("mode", mode, why)
             self.mode = mode
 
-    # ---------- driver ----------
+    # ---------- quality bookkeeping ----------
+    def _quality_cycle(self) -> None:
+        """Retention (optional), gap summary (per-table expected intervals),
+        defensive duplicate count."""
+        now_ms = int(time.time() * 1000)
+        # raw-delete retention (default OFF)
+        if self.settings.orderbook_retention_s > 0:
+            deleted = self.storage.compact_orderbook(
+                now_ms - int(self.settings.orderbook_retention_s * 1000))
+            if deleted:
+                self.storage.save_quality("retention", "orderbook_deleted", deleted)
+        # downsample retention (default OFF): older than N days -> 1 row/min
+        if self.settings.retention_full_days > 0:
+            cutoff = now_ms - int(self.settings.retention_full_days * 86400 * 1000)
+            for table in ("lbank_market", "lbank_orderbook", "lbank_funding"):
+                deleted = self.storage.downsample_table(table, cutoff)
+                if deleted:
+                    self.storage.save_quality("retention",
+                                              f"{table}_downsampled", deleted)
+        # gap summaries with per-table expected intervals
+        from data.quality import duplicates_in_table, expected_interval_s, summarize_gaps
+        for table in ("lbank_market", "lbank_orderbook"):
+            expected = expected_interval_s(table, self.settings)
+            summary = summarize_gaps(self.storage.conn, table, expected,
+                                     self.settings.gap_multiplier)
+            if summary["count"] > 0:
+                self.storage.save_quality("gaps", f"{table}_count", summary["count"])
+                self.storage.save_quality("gaps", f"{table}_worst_s",
+                                          summary["worst_gap_s"])
+            dups = duplicates_in_table(self.storage.conn, table)
+            if dups > 0:
+                self.storage.save_quality("duplicates", f"{table}_residual", dups)
+
+    # ---------- drivers ----------
     async def run_once(self) -> dict[str, int]:
+        """Single step for --once: one market poll + one round-robin book
+        request + external + quality bookkeeping."""
         stats: dict[str, int] = {}
         stats["market"] = await self.poll_market()
-        stats["orderbook"] = await self.poll_deep_books()
+        stats["orderbook"] = await self.poll_one_book()
         await self.poll_external()
         self._quality_cycle()
         self.storage.save_health("lbank.cycle", "ok", "heartbeat")
         return stats
 
-    def _quality_cycle(self) -> None:
-        """Per-cycle quality bookkeeping: retention (optional), gap summary,
-        defensive duplicate count."""
-        # retention/compaction (default OFF)
-        if self.settings.orderbook_retention_s > 0:
-            now_ms = int(time.time() * 1000)
-            deleted = self.storage.compact_orderbook(
-                now_ms - int(self.settings.orderbook_retention_s * 1000))
-            if deleted:
-                self.storage.save_quality("retention", "orderbook_deleted", deleted)
-        # gap detection summary (detailed per-symbol view lives in report.py)
-        from data.quality import duplicates_in_table, summarize_gaps
-        for table in ("lbank_market", "lbank_orderbook"):
-            summary = summarize_gaps(
-                self.storage.conn, table,
-                self.settings.loop_interval_s, self.settings.gap_multiplier)
-            if summary["count"] > 0:
-                self.storage.save_quality(
-                    "gaps", f"{table}_count", summary["count"])
-                self.storage.save_quality(
-                    "gaps", f"{table}_worst_s", summary["worst_gap_s"])
-            dups = duplicates_in_table(self.storage.conn, table)
-            if dups > 0:
-                self.storage.save_quality(
-                    "duplicates", f"{table}_residual", dups)
+    async def _market_loop(self) -> None:
+        while True:
+            started = time.monotonic()
+            try:
+                await self.poll_market()
+                self._quality_cycle()
+                self.storage.save_health("lbank.cycle", "ok", "heartbeat")
+            except Exception as exc:  # noqa: BLE001
+                log.error("market cycle failed: %s", fmt_exc(exc))
+                self.storage.save_health("lbank.cycle", "error", fmt_exc(exc)[:400])
+            elapsed = time.monotonic() - started
+            await asyncio.sleep(max(0.0, self.settings.market_interval_s - elapsed))
 
-    async def run_forever(self, interval_s: Optional[float] = None) -> None:
-        interval_s = interval_s or self.settings.loop_interval_s
-        await self.refresh_symbols()
+    async def _book_loop(self) -> None:
+        # pacing is enforced by the shared global limiter inside LBankClient
         while True:
             try:
-                await self.run_once()
+                await self.poll_one_book()
             except Exception as exc:  # noqa: BLE001
-                log.error("cycle failed: %s", exc)
-                self.storage.save_health("lbank.cycle", "error", str(exc)[:400])
-                self.storage.save_health("lbank", "error", str(exc)[:400])
-            await asyncio.sleep(interval_s)
+                log.error("book loop failed: %s", fmt_exc(exc))
+            await asyncio.sleep(0.01)
+
+    async def run_forever(self) -> None:
+        await self.refresh_symbols()
+        await asyncio.gather(self._market_loop(), self._book_loop())
 
 
 async def build_collector(settings: Optional[Settings] = None) -> Collector:

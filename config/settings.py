@@ -110,11 +110,22 @@ class Settings:
     db_path: Path = field(default_factory=lambda: REPO_ROOT / "data" / "bot.db")
 
     # --- data quality (Stage 1 additions) ---
-    loop_interval_s: float = field(default_factory=lambda: _env_float("LOOP_INTERVAL_S", 5.0))
+    # Decoupled loops: marketData is ONE bulk request every market_interval_s;
+    # order-book requests run round-robin over top-N through the SAME global
+    # limiter (min_request_interval_s), so books get
+    # (1 - 1/(market_interval_s * rate)) of the budget and per-symbol cadence
+    # is ~= deep_book_symbols / (rate - 1/market_interval_s).
+    market_interval_s: float = field(
+        default_factory=lambda: _env_float("MARKET_INTERVAL_S", 5.0)
+    )
     gap_multiplier: int = field(default_factory=lambda: _env_int("GAP_MULTIPLIER", 3))
     orderbook_retention_s: float = field(
         default_factory=lambda: _env_float("ORDERBOOK_RETENTION_S", 0.0)
-    )  # 0 = retention/compaction OFF
+    )  # 0 = raw-delete retention OFF
+    retention_full_days: float = field(
+        default_factory=lambda: _env_float("RETENTION_FULL_DAYS", 0.0)
+    )  # 0 = downsample retention OFF; >0: tables older than N days are
+    # downsampled to the last row per (symbol, minute)
 
     def assert_safe_mode(self) -> None:
         if self.trading_mode == "live" and not (self.live_trading and self.live_ack):

@@ -101,11 +101,24 @@ def test_retention_disabled_by_default_in_collector(tmp_path):
     collector = _make_collector(tmp_path, settings=s)
     asyncio.run(collector.refresh_symbols())
     asyncio.run(collector.poll_market())
-    asyncio.run(collector.poll_deep_books())
+    asyncio.run(collector.poll_one_book())
     before = collector.storage.row_counts()["lbank_orderbook"]
     collector._quality_cycle()
     after = collector.storage.row_counts()["lbank_orderbook"]
     assert before == after > 0
+    collector.storage.close()
+
+
+def test_downsample_retention_keeps_last_per_minute(tmp_path):
+    s = Settings(min_request_interval_s=0.0, retention_full_days=1.0)
+    collector = _make_collector(tmp_path, settings=s)
+    # rows older than 1 day within the same minute -> only last kept
+    old = 1_000_000  # same minute, 3 rows
+    collector.storage.save_orderbook(book("X", old))
+    collector.storage.save_orderbook(book("X", old + 1_000))
+    collector.storage.save_orderbook(book("X", old + 2_000))
+    collector._quality_cycle()
+    assert collector.storage.row_counts()["lbank_orderbook"] == 1
     collector.storage.close()
 
 
@@ -147,19 +160,45 @@ def test_collector_records_market_duplicates(tmp_path):
 def test_report_includes_new_sections(tmp_path):
     db = tmp_path / "r.db"
     storage = Storage(db)
+    # 25s gap on X (10k->30k); far-future row on Y -> span >= 1h for growth/day
     storage.save_market([snap("X", 0), snap("X", 5_000),
-                         snap("X", 5_000 + 25_000)])  # 25s gap
+                         snap("X", 30_000), snap("Y", 32_000_000)])
     storage.save_orderbook(book("X", 0))
     storage.save_health("lbank.cycle", "ok", "heartbeat")
     storage.save_health("lbank.cycle", "error", "boom")
+    storage.save_health("lbank.cycle", "error", "boom")
     storage.close()
     text = report_module.report(db, settings=Settings())
-    assert "uptime: 50.0%" in text
-    assert "X: 25s" in text
+    assert "DB file:" in text
+    assert "uptime: 33.3%" in text
+    assert "X: 1 gaps, 25s total" in text
+    assert "boom" in text  # failed cycles listed with error type
     assert "duplicates, rate" in text
-    assert "DB size:" in text
     assert "Snapshots per symbol" in text
-    assert "Estimated growth" in text
+    assert "[crypto]" in text
+    assert "rows/day" in text        # measured, span >= 1h
+    assert "Disk estimate" in text
+
+
+def test_report_growth_requires_1h_span(tmp_path):
+    db = tmp_path / "short.db"
+    storage = Storage(db)
+    storage.save_market([snap("X", 0), snap("X", 30_000)])  # 30s span only
+    storage.close()
+    text = report_module.report(db, settings=Settings())
+    assert "rows/day" not in text.split("Disk estimate")[0].split("Uptime")[0]
+
+
+def test_report_categories(tmp_path):
+    db = tmp_path / "cat.db"
+    storage = Storage(db)
+    storage.save_market([snap("AAPLUSDT", 0), snap("SILVERUSDT", 0),
+                         snap("BTCUSDT", 0)])
+    storage.close()
+    text = report_module.report(db, settings=Settings())
+    assert "AAPLUSDT" in text and "[stock]" in text
+    assert "SILVERUSDT" in text and "[commodity]" in text
+    assert "BTCUSDT" in text and "[crypto]" in text
 
 
 def _make_collector(tmp_path: Path,

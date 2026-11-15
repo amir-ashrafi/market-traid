@@ -139,6 +139,39 @@ class Storage:
                 "DELETE FROM lbank_orderbook WHERE ts < ?", (before_ts_ms,))
         return self.conn.total_changes - before
 
+    def downsample_table(self, table: str, before_ts_ms: int) -> int:
+        """Downsample retention (owner proposal, default off): keep only the
+        LAST row per (symbol, minute) for rows older than before_ts_ms."""
+        assert table in ("lbank_market", "lbank_orderbook", "lbank_funding")
+        with self.conn:
+            before = self.conn.total_changes
+            self.conn.execute(
+                f"DELETE FROM {table} WHERE ts < ? AND EXISTS ("
+                f"  SELECT 1 FROM {table} t2"
+                f"  WHERE t2.symbol = {table}.symbol"
+                f"    AND t2.ts / 60000 = {table}.ts / 60000"
+                f"    AND t2.ts > {table}.ts)", (before_ts_ms,))
+        return self.conn.total_changes - before
+
+    def table_bytes(self) -> dict[str, int]:
+        """Measured per-table+index bytes via SQLite dbstat; falls back to an
+        empty dict when dbstat is unavailable."""
+        try:
+            rows = self.conn.execute(
+                "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name").fetchall()
+        except sqlite3.Error:
+            return {}
+        sizes: dict[str, int] = {}
+        for name, size in rows:
+            base = name
+            for tbl in ("lbank_market", "lbank_funding", "lbank_orderbook",
+                        "lbank_symbols", "ext_oi", "ext_funding"):
+                if name.startswith(tbl) or name == tbl:
+                    base = tbl
+                    break
+            sizes[base] = sizes.get(base, 0) + int(size)
+        return sizes
+
     # --- external reference data (always labeled) ---
     def save_ext_oi(self, points: Iterable[ExtOIPoint]) -> None:
         rows = [(p.ts_ms, p.exchange, p.symbol_ext, p.symbol_lbank, p.oi,
@@ -219,7 +252,7 @@ class Storage:
         ).fetchall()
 
     def time_span_ms(self, table: str = "lbank_market") -> tuple[int, int] | None:
-        assert table in ("lbank_market", "lbank_orderbook")
+        assert table in ("lbank_market", "lbank_orderbook", "lbank_funding")
         row = self.conn.execute(
             f"SELECT MIN(ts), MAX(ts) FROM {table}").fetchone()
         if row and row[0] is not None and row[1] is not None:

@@ -75,19 +75,33 @@ when external data is fresh, and degrades to `core` on simulated 403s.
 
 ## Stage 1 additions (owner-requested, implemented offline)
 
-- Gap detection per symbol (> GAP_MULTIPLIER x LOOP_INTERVAL_S, default 3x5s),
-  stored in `data_quality`, reported per symbol by report.py.
+- Gap detection per symbol with per-table expected intervals (market:
+  GAP_MULTIPLIER x MARKET_INTERVAL_S = 3x5s; orderbook: GAP_MULTIPLIER x
+  deep_book_symbols/request-rate = 3x~20s), stored in `data_quality`,
+  summarized by report.py (worst 10 symbols, longest, cause split
+  routine/downtime/error-overlap).
 - Duplicate protection: UNIQUE(symbol, ts) indexes on
   lbank_market/lbank_orderbook/lbank_funding; rejected duplicates counted and
   rate-reported; defensive residual check in report.py.
-- report.py now includes: uptime % (cycle heartbeats), gaps per symbol,
-  duplicate rate, snapshots per symbol, DB size + estimated growth/day.
-- Optional order-book retention/compaction (ORDERBOOK_RETENTION_S, default off).
-- README documents the ~20 s/symbol order-book resolution limit at 1 req/s and
-  its implication for pump/dump detection (book confirmations lag fast moves).
+- report.py now includes: DB path, measured rows/day + MiB/day per table
+  (span >= 1h), uptime % (cycle heartbeats), failed cycles with timestamps
+  and error types, gap summary, duplicate rate, snapshots per symbol with
+  category tags (crypto/stock/commodity), disk estimate for the current
+  cadence, retention proposal.
+- Optional retention, both default OFF: ORDERBOOK_RETENTION_S (raw delete) and
+  RETENTION_FULL_DAYS (downsample older data to last row per symbol-minute).
+- Post-live-run redesign (2.4h / 270 cycles): collector loops are decoupled —
+  marketData bulk poll every 5s in its own loop; order-book loop round-robins
+  the top-N book symbols through the same global 1 req/s limiter (~25s/symbol
+  cadence). README documents the book-confirmation lag for pump/dump signals.
 
 ## Open questions for the owner
 
+0. **Known open bug from the live run:** every stored order-book payload was
+   empty (`{"bids": [], "asks": []}`) — the real `marketOrder` response shape
+   differs from the doc. `parse_orderbook` is now defensive and the collector
+   records an `empty_payload` quality metric; the true shape must be verified
+   on the first authorized live run before Stage 2 book-based signals.
 1. First live data run (`main.py --once`) needs your authorization; rate-limit
    calibration will be measured then (gently, per rules).
 2. Confirm order-book depth parameter upper bound at that time (one-off check).

@@ -2,8 +2,13 @@
 
 Run: .venv/bin/python report.py [--db data/bot.db]
 
-Includes (per owner request, Stage 1): uptime %, gaps per symbol,
-duplicate rate, snapshots per symbol, DB size and estimated growth/day.
+Per owner feedback (post-2.4h-live-run):
+- gaps summarized (total, worst symbols, longest) with per-table expected
+  intervals (market: mult x market_interval; orderbook: mult x N/rate);
+- growth/day only when a table's span >= 1 hour;
+- symbol category tags (crypto vs tokenized stock/commodity);
+- failed collection cycles listed with timestamps and error types;
+- disk estimate for the decoupled cadence + retention proposal.
 """
 from __future__ import annotations
 
@@ -14,30 +19,70 @@ from config.settings import Settings, get_settings
 
 
 def report(db_path: Path, settings: Settings | None = None) -> str:
-    from data.quality import detect_gaps, duplicates_in_table
+    from data.categories import classify
+    from data.quality import detect_gaps, duplicates_in_table, expected_interval_s
     from data.storage import Storage
 
     s = settings or get_settings()
     storage = Storage(db_path)
     try:
         lines = ["=" * 60, "DATA-QUALITY + MAPPING REPORT (offline, from DB)",
-                 "=" * 60, "", "Table row counts:"]
+                 f"DB file: {db_path.resolve()}", "=" * 60, "", "Table row counts:"]
         counts = storage.row_counts()
         for table, n in counts.items():
             lines.append(f"  {table:20s} {n}")
 
-        # --- DB size & growth ---
+        # --- sizes, measured rows/day + MB/day per table (span >= 1h only) ---
         size = db_path.stat().st_size if db_path.exists() else 0
-        lines += ["", f"DB size: {size / 1024:.1f} KiB ({size} bytes)"]
-        span = storage.time_span_ms()
-        if span and span[1] > span[0]:
+        table_bytes = storage.table_bytes()
+        avg_bytes: dict[str, float] = {}
+        for table in ("lbank_market", "lbank_orderbook", "lbank_funding"):
+            n = counts.get(table, 0)
+            if n and table_bytes.get(table):
+                avg_bytes[table] = table_bytes[table] / n
+        lines += ["", f"DB size: {size / 1024 / 1024:.2f} MiB ({size} bytes)"]
+        if table_bytes:
+            lines.append("  measured per table+indexes (dbstat):")
+            for table, b in sorted(table_bytes.items(), key=lambda kv: -kv[1]):
+                lines.append(f"    {table:20s} {b / 1024 / 1024:.2f} MiB")
+        for table in ("lbank_market", "lbank_orderbook", "lbank_funding"):
+            span = storage.time_span_ms(table)
+            n = counts.get(table, 0)
+            if not span or span[1] <= span[0] or n == 0:
+                continue
             days = (span[1] - span[0]) / 1000 / 86400
-            growth = size / days if days > 0 else size
-            lines.append(f"Data span: {days:.2f} days")
-            lines.append(f"Estimated growth: {growth / 1024 / 1024:.2f} MiB/day "
-                         "(based on actual span so far)")
+            if days < 1 / 24:  # growth/day only meaningful for span >= 1 hour
+                continue
+            rpd = n / days
+            mbpd = rpd * avg_bytes.get(table, 0) / 1024 / 1024
+            lines.append(f"  {table}: {rpd:,.0f} rows/day, "
+                         f"{mbpd:.2f} MiB/day measured over {days:.2f} days")
 
-        # --- uptime % ---
+        # --- disk estimate for the decoupled cadence + retention proposal ---
+        lines += ["", "Disk estimate (decoupled cadence, from settings + "
+                  "measured avg row size):"]
+        n_symbols = counts.get("lbank_symbols") or 0
+        est_market_rows = n_symbols * 86400 / s.market_interval_s
+        rate = 1.0 / max(s.min_request_interval_s, 1e-9)
+        est_book_rows = 86400 * rate * (1 - 1 / (s.market_interval_s * rate))
+        est_book_rows = max(0.0, est_book_rows)
+        if avg_bytes.get("lbank_market"):
+            lines.append(f"  lbank_market  ~{est_market_rows:,.0f} rows/day"
+                         f" -> {est_market_rows * avg_bytes['lbank_market'] / 1024 / 1024:.1f} MiB/day")
+        else:
+            lines.append(f"  lbank_market  ~{est_market_rows:,.0f} rows/day")
+        if avg_bytes.get("lbank_orderbook"):
+            lines.append(f"  lbank_orderbook ~{est_book_rows:,.0f} rows/day"
+                         f" -> {est_book_rows * avg_bytes['lbank_orderbook'] / 1024 / 1024:.1f} MiB/day")
+        else:
+            lines.append(f"  lbank_orderbook ~{est_book_rows:,.0f} rows/day")
+        lines.append("  Retention proposal (configurable, default OFF): "
+                     "RETENTION_FULL_DAYS>0 keeps full resolution for N days, "
+                     "then downsamples market/orderbook/funding to the last "
+                     "row per (symbol, minute); ORDERBOOK_RETENTION_S raw-"
+                     "deletes old book snapshots when set.")
+
+        # --- uptime ---
         lines += ["", "Uptime (collector cycles, from collector_health):"]
         total, ok = _cycle_stats(storage)
         if total:
@@ -45,45 +90,68 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
         else:
             lines.append("  (no cycle heartbeats yet)")
 
-        # --- gaps per symbol ---
-        lines += ["", "Gaps (per symbol, > gap_multiplier x loop_interval_s = "
-                  f"{s.gap_multiplier}x {s.loop_interval_s:.0f}s = "
-                  f"{s.gap_multiplier * s.loop_interval_s:.0f}s):"]
-        any_gaps = False
+        # --- failed cycles ---
+        lines += ["", "Failed cycles (error heartbeats):"]
+        failed = _failed_cycles(storage)
+        if not failed:
+            lines.append("  (none)")
+        for detail, n, examples in failed:
+            lines.append(f"  {n}x '{detail[:80]}' e.g. ts={examples}")
+        lines.append("  (historical rows may show empty detail; newer builds "
+                     "log 'ExceptionType: message')")
+
+        # --- gap summary ---
+        lines += ["", "Gap summary (per table; flag when > "
+                  f"{s.gap_multiplier}x expected):"]
         for table in ("lbank_market", "lbank_orderbook"):
-            gaps = detect_gaps(storage.conn, table,
-                               s.loop_interval_s, s.gap_multiplier)
-            if gaps:
-                any_gaps = True
-            lines.append(f"  [{table}]")
+            expected = expected_interval_s(table, s)
+            gaps = detect_gaps(storage.conn, table, expected, s.gap_multiplier)
+            lines.append(f"  [{table}] expected interval ~{expected:.0f}s, "
+                         f"threshold {expected * s.gap_multiplier:.0f}s")
             if not gaps:
                 lines.append("    (no gaps)")
-            for g in gaps[:50]:
-                lines.append(f"    {g.symbol}: {g.gap_s:.0f}s "
-                             f"(ts {g.from_ts_ms} -> {g.to_ts_ms})")
-            if len(gaps) > 50:
-                lines.append(f"    ... and {len(gaps) - 50} more")
-        if not any_gaps:
-            pass
+                continue
+            worst = max(gaps, key=lambda g: g.gap_s)
+            by_symbol: dict[str, list[float]] = {}
+            for g in gaps:
+                by_symbol.setdefault(g.symbol, []).append(g.gap_s)
+            causes = _gap_causes(storage, gaps, expected)
+            lines.append(f"    total gaps: {len(gaps)}  "
+                         f"longest: {worst.symbol} {worst.gap_s:.0f}s")
+            top10 = sorted(by_symbol.items(),
+                           key=lambda kv: -sum(kv[1]))[:10]
+            lines.append("    worst symbols by total gap time:")
+            for symbol, gap_list in top10:
+                lines.append(f"      {symbol}: {len(gap_list)} gaps, "
+                             f"{sum(gap_list):.0f}s total")
+            lines.append(f"    causes: routine={causes['routine']} "
+                         f"downtime?={causes['downtime']} "
+                         f"error-overlap={causes['error']}")
 
         # --- duplicates ---
         lines += ["", "Duplicates (defensive check; inserts are UNIQUE-guarded):"]
         for table in ("lbank_market", "lbank_orderbook"):
             dup = duplicates_in_table(storage.conn, table)
             total_rows = counts.get(table, 0)
-            rate = dup / total_rows if total_rows else 0.0
-            lines.append(f"  {table}: {dup} duplicates, rate {rate:.2%}")
+            rate_dup = dup / total_rows if total_rows else 0.0
+            lines.append(f"  {table}: {dup} duplicates, rate {rate_dup:.2%}")
 
-        # --- snapshots per symbol ---
+        # --- snapshots per symbol with category tags ---
         for table in ("lbank_market", "lbank_orderbook"):
-            lines += ["", f"Snapshots per symbol [{table}]:"]
+            lines += ["", f"Snapshots per symbol [{table}] (category tag):"]
             rows = storage.snapshots_per_symbol(table)
             if not rows:
                 lines.append("  (no data yet)")
+            cat_totals: dict[str, int] = {}
+            for symbol, n in rows:
+                cat = classify(symbol)
+                cat_totals[cat] = cat_totals.get(cat, 0) + n
             for symbol, n in rows[:50]:
-                lines.append(f"  {symbol:24s} {n}")
+                lines.append(f"  {symbol:24s} {n:>8d}  [{classify(symbol)}]")
             if len(rows) > 50:
                 lines.append(f"  ... and {len(rows) - 50} more")
+            lines.append(f"  category totals: " +
+                         ", ".join(f"{k}={v}" for k, v in sorted(cat_totals.items())))
 
         lines += ["", "Data quality metrics (recorded per cycle):"]
         quality = storage.data_quality_summary()
@@ -111,9 +179,9 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
             lines.append(f"  ... and {len(unmapped) - 50} more")
 
         lines += ["", "NOTE: ext_* tables are 'external reference — NOT LBank data'.",
-                  "NOTE: order-book resolution is ~loop-interval x deep_book_symbols "
-                  f"(~{s.loop_interval_s * s.deep_book_symbols:.0f}s/symbol at 1 req/s) "
-                  "— see README."]
+                  "NOTE: per-symbol order-book cadence ~= deep_book_symbols / "
+                  "(request rate - market bulk share); book confirmations lag "
+                  "fast moves — see README."]
         return "\n".join(lines)
     finally:
         storage.close()
@@ -126,6 +194,40 @@ def _cycle_stats(storage) -> tuple[int, int]:
     stats = {status: n for status, n in rows}
     total = sum(stats.values())
     return total, stats.get("ok", 0)
+
+
+def _failed_cycles(storage) -> list[tuple[str, int, str]]:
+    """Group cycle errors by detail (error type); show sample timestamps."""
+    rows = storage.conn.execute(
+        "SELECT detail, COUNT(*), MIN(ts), MAX(ts) FROM collector_health "
+        "WHERE source='lbank.cycle' AND status='error' "
+        "GROUP BY detail ORDER BY COUNT(*) DESC").fetchall()
+    out = []
+    for detail, n, lo, hi in rows:
+        stamps = storage.conn.execute(
+            "SELECT ts FROM collector_health WHERE source='lbank.cycle' "
+            "AND status='error' AND detail=? ORDER BY ts LIMIT 5",
+            (detail,)).fetchall()
+        out.append((detail or "(empty detail)", n,
+                    ",".join(str(t[0]) for t in stamps)))
+    return out
+
+
+def _gap_causes(storage, gaps, expected_s: float) -> dict[str, int]:
+    """Classify gaps: 'error' = overlaps a recorded error heartbeat;
+    'downtime' = > 10x expected (long outage, no error row recorded);
+    'routine' = everything else."""
+    err_ts = [r[0] for r in storage.conn.execute(
+        "SELECT ts FROM collector_health WHERE status='error'").fetchall()]
+    causes = {"routine": 0, "downtime": 0, "error": 0}
+    for g in gaps:
+        if any(g.from_ts_ms <= t <= g.to_ts_ms for t in err_ts):
+            causes["error"] += 1
+        elif g.gap_s > 10 * expected_s:
+            causes["downtime"] += 1
+        else:
+            causes["routine"] += 1
+    return causes
 
 
 def main() -> None:

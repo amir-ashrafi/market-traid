@@ -6,6 +6,7 @@ mode recording, divergence events stored with the external label.
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Optional
 
 from config.settings import LBANK_REST_BASE, Settings
@@ -76,12 +77,92 @@ def test_run_once_persists_lbank_data(tmp_path):
     collector = build_collector(tmp_path)
     asyncio.run(collector.refresh_symbols())
     asyncio.run(collector.poll_market())
-    asyncio.run(collector.poll_deep_books())
+    asyncio.run(collector.poll_one_book())
     counts = collector.storage.row_counts()
     assert counts["lbank_symbols"] == 2
     assert counts["lbank_market"] == 3
-    # fixture has 3 symbols; deep-book poll caps at deep_book_symbols
-    assert counts["lbank_orderbook"] == min(3, collector.settings.deep_book_symbols)
+    # one round-robin book request per poll_one_book call
+    assert counts["lbank_orderbook"] == 1
+    collector.storage.close()
+
+
+def test_round_robin_cycles_top_n(tmp_path):
+    collector = build_collector(tmp_path)
+    asyncio.run(collector.refresh_symbols())
+    asyncio.run(collector.poll_market())
+    seen = []
+    for _ in range(4):
+        asyncio.run(collector.poll_one_book())
+    rows = collector.storage.conn.execute(
+        "SELECT symbol FROM lbank_orderbook ORDER BY ts, rowid").fetchall()
+    seen = [r[0] for r in rows]
+    # top-N by turnover from fixture: SPACE1USDT(496k) < CGPTUSDT(556k)
+    # < BIANRENSHENGUSDT(3.4M) -> descending: BIAN, CGPT, SPACE, then wrap BIAN
+    assert seen[0] == "BIANRENSHENGUSDT"
+    assert seen[1] == "CGPTUSDT"
+    assert seen[2] == "SPACE1USDT"
+    assert seen[3] == "BIANRENSHENGUSDT"  # wrapped -> list refreshed
+    collector.storage.close()
+
+
+def test_decoupled_loops_market_independent_of_books(tmp_path):
+    """Market loop must not wait for book requests: with a book loop burning
+    the request budget, market rows still appear every ~market_interval_s."""
+    import time as _time
+
+    s = Settings(min_request_interval_s=0.05, market_interval_s=0.15)
+    collector = build_collector(tmp_path, settings=s)
+    asyncio.run(collector.refresh_symbols())
+
+    async def scenario():
+        tasks = [asyncio.create_task(collector._market_loop()),
+                 asyncio.create_task(collector._book_loop())]
+        await asyncio.sleep(0.8)
+        for t in tasks:
+            t.cancel()
+
+    asyncio.run(scenario())
+    market_batches = collector.storage.conn.execute(
+        "SELECT COUNT(DISTINCT ts) FROM lbank_market").fetchone()[0]
+    book_rows = collector.storage.row_counts()["lbank_orderbook"]
+    # >= 3 distinct market batches in 0.8s at 0.15s interval
+    assert market_batches >= 3, market_batches
+    assert book_rows >= 1
+    collector.storage.close()
+
+
+def test_global_limiter_sequential(tmp_path):
+    """All requests (market + books) go through one limiter: request STARTS
+    must be >= min_request_interval_s apart, and never concurrent."""
+    import httpx
+
+    starts: list[float] = []
+
+    def timing_handler(request: httpx.Request) -> httpx.Response:
+        starts.append(time.time())
+        if request.url.path.endswith("/marketData"):
+            return httpx.Response(200, json=load("lbank_market_data.json"))
+        if request.url.path.endswith("/instrument"):
+            return httpx.Response(200, json=load("lbank_instrument.json"))
+        return httpx.Response(200, json=load("lbank_orderbook.json"))
+
+    s = Settings(min_request_interval_s=0.05, market_interval_s=0.12)
+    lbank = LBankClient(s, transport=httpx.MockTransport(timing_handler),
+                        base_url=LBANK_REST_BASE)
+    storage = Storage(tmp_path / "pacer.db")
+    collector = Collector(s, storage, lbank)
+
+    async def scenario():
+        await collector.refresh_symbols()
+        tasks = [asyncio.create_task(collector._market_loop()),
+                 asyncio.create_task(collector._book_loop())]
+        await asyncio.sleep(0.5)
+        for t in tasks:
+            t.cancel()
+
+    asyncio.run(scenario())
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    assert gaps and min(gaps) >= s.min_request_interval_s * 0.9
     collector.storage.close()
 
 

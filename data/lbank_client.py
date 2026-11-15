@@ -66,20 +66,43 @@ def parse_market(raw: dict, ts_ms: int) -> MarketSnapshot:
 
 
 def parse_orderbook(symbol: str, raw: dict, depth: int, ts_ms: int) -> OrderBookSnapshot:
-    def levels(side: Any) -> tuple[OrderBookLevel, ...]:
-        return tuple(
-            OrderBookLevel(price=_f(lv.get("price")) or 0.0,
-                           volume=_f(lv.get("volume")) or 0.0,
-                           orders=_f(lv.get("orders")))
-            for lv in (side or [])
-        )
+    """Defensive parsing. The official doc shows {asks, bids, symbol} at top
+    level, but live responses may wrap the payload in "data" or use list-form
+    levels [price, volume]. Unrecognized/empty shapes parse to an EMPTY book;
+    the collector records an 'empty_payload' quality metric so drift is visible
+    instead of silently pretending we have depth data."""
 
+    def as_level(lv: Any) -> Optional[OrderBookLevel]:
+        if isinstance(lv, dict):
+            price = _f(lv.get("price"))
+            volume = _f(lv.get("volume"))
+            orders = _f(lv.get("orders"))
+        elif isinstance(lv, (list, tuple)) and len(lv) >= 2:
+            price, volume = _f(lv[0]), _f(lv[1])
+            orders = _f(lv[2]) if len(lv) >= 3 else None
+        else:
+            return None
+        if price is None or volume is None:
+            return None
+        return OrderBookLevel(price=price, volume=volume, orders=orders)
+
+    def levels(side: Any) -> tuple[OrderBookLevel, ...]:
+        out = []
+        for lv in (side or []) if isinstance(side, list) else []:
+            level = as_level(lv)
+            if level:
+                out.append(level)
+        return tuple(out)
+
+    body = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+    bids = levels(body.get("bids"))
+    asks = levels(body.get("asks"))
     return OrderBookSnapshot(
         symbol=symbol,
         ts_ms=ts_ms,
         depth=depth,
-        bids=levels(raw.get("bids")),
-        asks=levels(raw.get("asks")),
+        bids=bids,
+        asks=asks,
     )
 
 
@@ -95,6 +118,10 @@ class LBankClient:
         self.settings = settings
         self._client = httpx.AsyncClient(base_url=base_url, timeout=15.0, transport=transport)
         self._last_request_ts = 0.0
+        # ONE global sequential limiter: every request (market bulk, order
+        # book, time) passes through this lock, guaranteeing requests are
+        # sequential and >= min_request_interval_s apart, across ALL loops.
+        self._req_lock = asyncio.Lock()
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -110,8 +137,9 @@ class LBankClient:
     async def _get(
         self, path: str, params: dict[str, Any]
     ) -> httpx.Response:
-        await self._pace()
-        return await self._client.get(path, params=params)
+        async with self._req_lock:
+            await self._pace()
+            return await self._client.get(path, params=params)
 
     async def get_instrument(self, product_group: str = LBANK_PRODUCT_GROUP) -> list[dict]:
         resp = await self._get("/cfd/openApi/v1/pub/instrument",

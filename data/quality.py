@@ -23,6 +23,21 @@ class Gap:
     to_ts_ms: int
 
 
+def expected_interval_s(table: str, settings) -> float:
+    """Per-table expected polling interval (owner-specified formulas):
+    - lbank_market:    one bulk request every settings.market_interval_s
+    - lbank_orderbook: round-robin over N symbols at the global request rate
+                       -> N / rate  where rate = 1/min_request_interval_s"""
+    from config.settings import Settings  # noqa: F401  (typing only)
+
+    if table == "lbank_market":
+        return settings.market_interval_s
+    if table == "lbank_orderbook":
+        rate = 1.0 / max(settings.min_request_interval_s, 1e-9)
+        return settings.deep_book_symbols / rate
+    raise ValueError(f"table must be one of {GAP_TABLES}")
+
+
 def detect_gaps(conn, table: str, expected_interval_s: float,
                 multiplier: int = 3) -> list[Gap]:
     """Returns detected gaps, oldest first. Uses SQL window functions."""
