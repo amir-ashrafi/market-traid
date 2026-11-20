@@ -15,6 +15,9 @@ class SymbolInfo:
     max_order_volume: float
     min_order_cost: float
     max_leverage: float
+    # VERIFIED against raw responses (Nov 15 2026): these are FRACTIONS of the
+    # reference price, NOT absolute prices. 0.05 = +/-5%, 0.1 = +/-10%,
+    # 0.2 = +/-20% (varies per symbol, e.g. BTCUSDT 0.05, SNDKUSDT 0.2).
     price_limit_upper: float
     price_limit_lower: float
 

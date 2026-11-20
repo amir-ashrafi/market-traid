@@ -25,6 +25,10 @@ cp .env.example .env   # optional; defaults are safe (external disabled)
 
 # Data-quality + mapping report (offline, from the stored DB):
 .venv/bin/python report.py            # or: report.py --db data/bot.db
+
+# Read-only dashboard (data health only; no trading controls, no live calls):
+.venv/bin/pip install streamlit       # if missing
+.venv/bin/streamlit run dashboard/app.py
 ```
 
 ## Decoupled collection loops (post-live-run redesign)
@@ -82,3 +86,20 @@ loops above). Consequences:
 
 See `docs/STAGE0_1_REPORT.md` for the Stage 0/1 verification report, measured
 facts, and known limitations. See `AGENTS.md` for hard safety rules.
+
+## Dashboard (read-only, data health only)
+
+`dashboard/app.py` is a minimal Streamlit UI that opens `data/bot.db` with
+SQLite URI `mode=ro` + `PRAGMA query_only=ON`, so it never writes, locks, or
+interferes with the running collector. No trading controls, no state-changing
+buttons, no API calls, no keys. Auto-refreshes every 30s; queries are cached
+and bounded (time windows / row limits) to stay light on a large DB.
+
+Pages: collector health (uptime, last cycle, failed cycles by error type,
+cycles/hour); data quality (rows/table, DB size, growth/day, worst-10 gap
+summary, duplicate rate, invalid order-book rows); symbols (search/filter,
+category, last price, 24h volume, funding rate + 4h/8h interval from
+`positionFeeTime`); symbol detail (price chart + latest valid order-book
+snapshot with depth chart and imbalance); external reference status. All
+order-book views use `is_valid=1` rows only, and external OI is labeled
+"external reference — NOT LBank data" and shown as disabled/not live-verified.

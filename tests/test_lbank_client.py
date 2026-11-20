@@ -20,12 +20,33 @@ def make_client(routes):
 
 def test_parse_market_fixture():
     raw = load("lbank_market_data.json")["data"][0]
-    snap = parse_market(raw, ts_ms=1794753630000)
+    snap = parse_market(raw, ts_ms=1794775792000)
     assert snap.symbol == "SPACE1USDT"
-    assert snap.last_price == 0.002733
+    assert snap.last_price == 0.002910
     assert snap.funding_rate == 0.00005
     assert snap.fee_interval_s == 14400
-    assert snap.volume_24h == 181353846.5
+    assert snap.volume_24h == 224179899.2
+
+
+def test_parse_market_accepts_string_and_numeric_fields():
+    """Real responses mix types (e.g. priceTick numeric, minOrderVolume
+    string); the parser must accept both."""
+    from data.lbank_client import parse_instrument
+
+    raw = {
+        "symbol": "TUSDT", "baseCurrency": "T",
+        "priceTick": 0.01, "volumeTick": "0.5",
+        "minOrderVolume": 1, "maxOrderVolume": "100",
+        "minOrderCost": 5.0, "maxLeverage": "50",
+        "priceLimitUpperValue": 0.05, "priceLimitLowerValue": "0.05",
+    }
+    info = parse_instrument(raw)
+    assert info.price_tick == 0.01
+    assert info.volume_tick == 0.5
+    assert info.min_order_volume == 1.0
+    assert info.max_order_volume == 100.0
+    assert info.max_leverage == 50.0
+    assert info.price_limit_lower == 0.05
 
 
 def test_market_data_via_mock_transport():
@@ -97,7 +118,13 @@ def test_instrument_parse():
     symbols = _run(client.fetch_symbols())
     assert symbols[0].symbol == "BTCUSDT"
     assert symbols[0].max_leverage == 200
-    assert symbols[1].symbol == "1000PEPEUSDT"
+    assert symbols[1].symbol == "ETHUSDT"
+    assert symbols[2].symbol == "SNDKUSDT"
+    # priceLimitUpper/LowerValue are FRACTIONS of the reference price
+    # (BTCUSDT 0.05 = +/-5%, SNDKUSDT 0.2 = +/-20%) — NOT absolute prices
+    assert symbols[0].price_limit_upper == 0.05
+    assert symbols[2].price_limit_upper == 0.2
+    assert symbols[2].price_limit_lower == 0.2
 
 
 def test_jitter_backoff_bounds():

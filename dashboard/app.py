@@ -1,0 +1,343 @@
+"""READ-ONLY Streamlit dashboard — data health only.
+
+Run:  .venv/bin/streamlit run dashboard/app.py
+
+Safety:
+- opens data/bot.db with sqlite URI mode=ro + PRAGMA query_only (never writes,
+  never locks, does not interfere with the running collector);
+- no trading controls, no state-changing buttons, no live API calls, no keys;
+- external OI is labeled "external reference — NOT LBank data" and shown as
+  disabled / not live-verified;
+- all order-book views use is_valid=1 rows only.
+
+Every page auto-refreshes every 30s (st.fragment run_every) and queries are
+cached for 30s. Row counts / windows are bounded to stay light on large DBs.
+"""
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+from config.settings import get_settings
+from dashboard import queries
+
+DB_PATH = get_settings().db_path
+
+st.set_page_config(page_title="LBANK_AI_BOT — data health",
+                   page_icon="📊", layout="wide")
+
+EXTERNAL_BANNER = (
+    "External OI/funding (Bybit/Binance) is **external reference — NOT LBank "
+    "data**. It is currently **disabled / not live-verified** and must never "
+    "be treated as LBank market data."
+)
+
+
+def _refresh(fn):
+    """Auto-refresh every 30s using st.fragment(run_every=...), with a safe
+    fallback for older Streamlit versions."""
+    fragment = getattr(st, "fragment", None)
+    if fragment is None:
+        return fn
+    try:
+        return fragment(run_every=30)(fn)
+    except TypeError:
+        return fragment()(fn)
+
+
+def _fmt_ts(ts_ms) -> str:
+    if ts_ms is None:
+        return "—"
+    return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime(
+        "%Y-%m-%d %H:%M:%S UTC")
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def q_health(db: str) -> dict:
+    conn = queries.connect_ro(db)
+    try:
+        return queries.collector_health(conn)
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def q_quality(db: str, window_s: float) -> dict:
+    conn = queries.connect_ro(db)
+    try:
+        return queries.data_quality(conn, db, gap_window_s=window_s)
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def q_symbols(db: str, search: str, category: str, limit: int) -> list[dict]:
+    conn = queries.connect_ro(db)
+    try:
+        return queries.symbols(conn, search, category, limit)
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def q_series(db: str, symbol: str) -> list[tuple[int, float]]:
+    conn = queries.connect_ro(db)
+    try:
+        return queries.symbol_price_series(conn, symbol)
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def q_book(db: str, symbol: str) -> dict | None:
+    conn = queries.connect_ro(db)
+    try:
+        return queries.latest_valid_orderbook(conn, symbol)
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def q_external(db: str) -> dict:
+    conn = queries.connect_ro(db)
+    try:
+        return queries.external_status(conn)
+    finally:
+        conn.close()
+
+
+def _open_or_stop(db: str) -> bool:
+    if not Path(db).exists():
+        st.error(f"Database not found: `{db}`. Run the collector first "
+                 "(`main.py --once`).")
+        return False
+    return True
+
+
+# ------------------------------------------------------------- page: health --
+
+@_refresh
+def page_health() -> None:
+    st.subheader("1 · Collector health")
+    h = q_health(str(DB_PATH))
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Uptime", f"{h['uptime_pct']:.1f}%" if h["uptime_pct"] is not None else "—")
+    c2.metric("Cycles (ok/total)",
+              f"{h['ok_cycles']} / {h['total_cycles']}")
+    c3.metric("Cycles / hour",
+              f"{h['cycles_per_hour']:.0f}" if h["cycles_per_hour"] is not None else "—")
+    c4.metric("Cycles last hour", f"{h['cycles_last_hour']}")
+
+    last = h["last_cycle"]
+    if last:
+        st.write(f"**Last cycle:** {_fmt_ts(last['ts'])} — "
+                 f"`{last['status']}` {last['detail']}")
+    else:
+        st.info("No cycle heartbeats yet.")
+    st.caption(f"Last ok: {_fmt_ts(h['last_ok_ts'])} · "
+               f"Last error: {_fmt_ts(h['last_error_ts'])} · "
+               f"Observed span: {h['span_hours']:.2f}h")
+
+    st.markdown("#### Failed cycles (grouped by error type)")
+    if not h["failed"]:
+        st.success("No failed cycles recorded.")
+    else:
+        st.dataframe(pd.DataFrame([
+            {"error": f["error"], "count": f["count"],
+             "first": _fmt_ts(f["first_ts"]), "last": _fmt_ts(f["last_ts"]),
+             "sample timestamps": ", ".join(_fmt_ts(t) for t in f["sample_ts"])}
+            for f in h["failed"]]), use_container_width=True, hide_index=True)
+    st.caption("Historical rows from before the logging fix may show "
+               "'(empty detail)'.")
+
+
+# ------------------------------------------------------------ page: quality --
+
+@_refresh
+def page_quality() -> None:
+    st.subheader("2 · Data quality")
+    window_h = st.select_slider("Gap analysis window (hours)",
+                                options=[1, 2, 6, 12, 24], value=1)
+    q = q_quality(str(DB_PATH), float(window_h * 3600))
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("DB size", f"{q['db_size_bytes'] / 1024 / 1024:.1f} MiB")
+    c2.metric("Order-book rows valid / total",
+              f"{q['book_valid']} / {q['book_total']}")
+    c3.metric("Invalid order-book rows (is_valid=0)", f"{q['book_invalid']}")
+
+    st.markdown("#### Rows per table")
+    st.dataframe(pd.DataFrame(
+        [{"table": t, "rows": n} for t, n in q["counts"].items()]),
+        use_container_width=True, hide_index=True)
+
+    st.markdown("#### Growth per day (only for tables with span ≥ 1h)")
+    if q["growth"]:
+        st.dataframe(pd.DataFrame([
+            {"table": g["table"], "rows/day": round(g["rows_per_day"]),
+             "MiB/day": round(g["mb_per_day"], 2),
+             "measured over days": round(g["span_days"], 2)}
+            for g in q["growth"]]), use_container_width=True, hide_index=True)
+    else:
+        st.info("Not enough time span yet for a per-day estimate.")
+
+    st.markdown(f"#### Gaps (last {window_h}h; worst 10 symbols)")
+    for table, g in q["gaps"].items():
+        if g is None:
+            continue
+        scope = "valid rows only" if g["valid_only"] else "all rows"
+        st.write(f"**{table}** — {scope}; expected ~"
+                 f"{g['threshold_s'] / get_settings().gap_multiplier:.0f}s, "
+                 f"threshold {g['threshold_s']:.0f}s")
+        c1, c2 = st.columns(2)
+        c1.metric("Gaps", g["count"])
+        c2.metric("Longest gap", f"{g['longest_s']:.0f}s")
+        if g["worst_symbols"]:
+            st.dataframe(pd.DataFrame([
+                {"symbol": s, "gaps": n, "total gap (s)": round(t)}
+                for s, n, t in g["worst_symbols"]]),
+                use_container_width=True, hide_index=True)
+        else:
+            st.success("No gaps in window.")
+
+    st.markdown("#### Duplicates (defensive; UNIQUE(symbol, ts) enforced)")
+    st.dataframe(pd.DataFrame([
+        {"table": t, "duplicates": v["duplicates"],
+         "rate": "—" if v["rate"] is None else f"{v['rate']:.3%}",
+         "note": v.get("note", "")}
+        for t, v in q["duplicates"].items()]),
+        use_container_width=True, hide_index=True)
+
+
+# ------------------------------------------------------------ page: symbols --
+
+@_refresh
+def page_symbols() -> None:
+    st.subheader("3 · Symbols")
+    c1, c2, c3 = st.columns([2, 1, 1])
+    search = c1.text_input("Search symbol", placeholder="e.g. BTC, AAPL")
+    category = c2.selectbox("Category", ["all", "crypto", "stock", "commodity"])
+    limit = c3.number_input("Max rows", min_value=25, max_value=2000,
+                            value=500, step=25)
+    rows = q_symbols(str(DB_PATH), search, category, int(limit))
+    if not rows:
+        st.info("No symbols match (or no market data yet).")
+        return
+    df = pd.DataFrame(rows)[[
+        "symbol", "category", "last_price", "volume_24h", "turnover_24h",
+        "funding_rate", "funding_interval"]]
+    st.dataframe(df, use_container_width=True, hide_index=True)
+    st.caption("Funding interval derived from positionFeeTime: 4h (14400s) "
+               "for crypto, 8h (28800s) for tokenized stocks/commodities. "
+               "Funding is per-interval, not annualized.")
+
+
+# ------------------------------------------------------- page: symbol detail --
+
+@_refresh
+def page_detail() -> None:
+    st.subheader("4 · Symbol detail")
+    rows = q_symbols(str(DB_PATH), "", "all", 2000)
+    if not rows:
+        st.info("No symbols yet.")
+        return
+    names = [r["symbol"] for r in rows]
+    c1, c2 = st.columns([2, 3])
+    default = names.index("BTCUSDT") if "BTCUSDT" in names else 0
+    symbol = c1.selectbox("Symbol", names, index=default)
+    c2.caption("Price chart uses lbank_market; order book uses the latest "
+               "is_valid=1 snapshot only.")
+
+    series = q_series(str(DB_PATH), symbol)
+    st.markdown("#### Price over time")
+    if len(series) < 2:
+        st.info("Not enough price points yet.")
+    else:
+        df = pd.DataFrame(series, columns=["ts", "price"])
+        df["time"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+        st.line_chart(df.set_index("time")["price"], height=280)
+
+    st.markdown("#### Latest valid order-book snapshot")
+    book = q_book(str(DB_PATH), symbol)
+    if book is None:
+        st.warning("No valid order-book snapshot for this symbol.")
+        return
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Best bid", f"{book['best_bid']}")
+    c2.metric("Best ask", f"{book['best_ask']}")
+    c3.metric("Mid", f"{book['mid']:.8g}" if book["mid"] else "—")
+    c4.metric("Imbalance", f"{book['imbalance']:+.3f}"
+              if book["imbalance"] is not None else "—")
+    st.caption(f"Snapshot age: {book['age_s']:.0f}s (book cadence ~22s/symbol "
+               "at 1 req/s over top-N; treat as lagging confirmation).")
+
+    levels = []
+    for lv in book["bids"]:
+        levels.append({"price": lv["price"], "bid_volume": lv["volume"],
+                       "ask_volume": None})
+    for lv in book["asks"]:
+        levels.append({"price": lv["price"], "bid_volume": None,
+                       "ask_volume": lv["volume"]})
+    if levels:
+        df = pd.DataFrame(levels).sort_values("price")
+        st.bar_chart(df, x="price", y=["bid_volume", "ask_volume"], height=260)
+    else:
+        st.info("Snapshot payload has no levels.")
+
+
+# ------------------------------------------------------------ page: external --
+
+@_refresh
+def page_external() -> None:
+    st.subheader("5 · External reference layer")
+    st.warning(EXTERNAL_BANNER)
+    e = q_external(str(DB_PATH))
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("External OI rows", f"{e['oi_rows']:,}")
+    c2.metric("External funding rows", f"{e['funding_rows']:,}")
+    c3.metric("Divergence events", f"{e['divergence_events']:,}")
+    c4.metric("Last external OI", _fmt_ts(e["last_oi_ts"]))
+    if e["by_exchange"]:
+        st.dataframe(pd.DataFrame(
+            [{"exchange": k, "oi rows": v} for k, v in e["by_exchange"].items()]),
+            use_container_width=True, hide_index=True)
+    st.caption("Status: disabled by default (EXTERNAL_ENABLE=false) and NOT "
+               "live-verified (both exchanges geo-blocked from the build "
+               "machine). Signals must record core vs core+external_OI "
+               "separately.")
+
+
+PAGES = {
+    "Collector health": page_health,
+    "Data quality": page_quality,
+    "Symbols": page_symbols,
+    "Symbol detail": page_detail,
+    "External reference": page_external,
+}
+
+
+def main() -> None:
+    st.title("LBANK_AI_BOT — data health (read-only)")
+    st.caption(f"DB: `{DB_PATH}` · opened read-only (mode=ro, query_only) · "
+               "auto-refresh 30s · no trading controls")
+    if not _open_or_stop(str(DB_PATH)):
+        return
+    try:
+        st.sidebar.header("Pages")
+        page = st.sidebar.radio("Page", list(PAGES), label_visibility="collapsed")
+        st.sidebar.divider()
+        st.sidebar.caption("External OI: disabled / not live-verified. "
+                           "External reference — NOT LBank data.")
+        st.sidebar.caption("Read-only: this dashboard never writes to the DB.")
+        PAGES[page]()
+    except sqlite3.Error as exc:
+        st.error(f"Read-only DB query failed: {type(exc).__name__}: {exc}")
+        st.caption("If the DB is in WAL mode, the -wal/-shm files must exist "
+                   "and be readable (they do while the collector runs).")
+
+
+main()

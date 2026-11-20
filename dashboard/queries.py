@@ -1,0 +1,350 @@
+"""READ-ONLY SQLite access for the dashboard. No network, no writes.
+
+The DB is opened with a `file:...?mode=ro` URI plus `PRAGMA query_only=ON`
+so the dashboard can never lock, modify, or interfere with the running
+collector. All queries are bounded (LIMIT / time windows) to stay light on a
+large DB. This module has NO Streamlit dependency so it can be unit-tested
+offline against fixtures.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from data.categories import classify
+from data.quality import expected_interval_s
+from data.storage import EXTERNAL_LABEL
+
+# Tables surfaced on the data-quality page (same set the collector maintains).
+ROW_COUNT_TABLES = (
+    "lbank_symbols", "lbank_market", "lbank_orderbook", "lbank_funding",
+    "ext_oi", "ext_funding", "symbol_mapping", "divergence_events",
+    "data_quality", "collector_health",
+)
+GROWTH_TABLES = ("lbank_market", "lbank_orderbook", "lbank_funding")
+
+
+def connect_ro(db_path: str | Path) -> sqlite3.Connection:
+    """Open the DB READ-ONLY. Never creates the file, never takes a write lock.
+    WAL readers do not block the collector's writer."""
+    path = Path(db_path)
+    if not path.exists():
+        raise FileNotFoundError(f"database not found: {path}")
+    conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,)).fetchone()
+    return row is not None
+
+
+def _count(conn: sqlite3.Connection, table: str) -> int:
+    if not _table_exists(conn, table):
+        return 0
+    return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+
+# ---------------------------------------------------------------- health ----
+
+def collector_health(conn: sqlite3.Connection,
+                     now_ms: Optional[int] = None) -> dict[str, Any]:
+    """Uptime %, last cycle, failed cycles grouped by error type, cycles/hour."""
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    out: dict[str, Any] = {
+        "total_cycles": 0, "ok_cycles": 0, "uptime_pct": None,
+        "last_cycle": None, "last_ok_ts": None, "last_error_ts": None,
+        "failed": [], "cycles_per_hour": None, "cycles_last_hour": 0,
+        "span_hours": 0.0,
+    }
+    if not _table_exists(conn, "collector_health"):
+        return out
+    rows = conn.execute(
+        "SELECT ts, status, detail FROM collector_health "
+        "WHERE source='lbank.cycle' ORDER BY ts").fetchall()
+    if not rows:
+        return out
+    total = len(rows)
+    ok = sum(1 for r in rows if r["status"] == "ok")
+    span_h = (rows[-1]["ts"] - rows[0]["ts"]) / 3_600_000
+    out.update(
+        total_cycles=total, ok_cycles=ok,
+        uptime_pct=(ok / total * 100) if total else None,
+        last_cycle={"ts": rows[-1]["ts"], "status": rows[-1]["status"],
+                    "detail": rows[-1]["detail"] or ""},
+        last_ok_ts=max((r["ts"] for r in rows if r["status"] == "ok"), default=None),
+        last_error_ts=max((r["ts"] for r in rows if r["status"] == "error"), default=None),
+        span_hours=span_h,
+        cycles_per_hour=(ok / span_h) if span_h > 0 else None,
+        cycles_last_hour=sum(
+            1 for r in rows
+            if r["status"] == "ok" and r["ts"] >= now_ms - 3_600_000),
+    )
+    failed = []
+    for grp in conn.execute(
+            "SELECT detail, COUNT(*) AS n, MIN(ts) AS first_ts, MAX(ts) AS last_ts "
+            "FROM collector_health WHERE source='lbank.cycle' AND status='error' "
+            "GROUP BY detail ORDER BY n DESC").fetchall():
+        samples = [r["ts"] for r in conn.execute(
+            "SELECT ts FROM collector_health WHERE source='lbank.cycle' "
+            "AND status='error' AND detail IS ? ORDER BY ts LIMIT 5",
+            (grp["detail"],)).fetchall()]
+        failed.append({"error": grp["detail"] or "(empty detail)",
+                       "count": grp["n"], "first_ts": grp["first_ts"],
+                       "last_ts": grp["last_ts"], "sample_ts": samples})
+    out["failed"] = failed
+    return out
+
+
+# ------------------------------------------------------------ data quality ----
+
+def _db_size_bytes(db_path: str | Path) -> int:
+    path = Path(db_path)
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(str(path) + suffix)
+        if p.exists():
+            total += p.stat().st_size
+    return total
+
+
+def _table_bytes(conn: sqlite3.Connection) -> dict[str, int]:
+    """dbstat per-table+index bytes (read-only); {} when unavailable."""
+    try:
+        rows = conn.execute(
+            "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name").fetchall()
+    except sqlite3.Error:
+        return {}
+    sizes: dict[str, int] = {}
+    for name, size in rows:
+        base = name
+        for tbl in GROWTH_TABLES:
+            if name == tbl or name.startswith(tbl):
+                base = tbl
+                break
+        sizes[base] = sizes.get(base, 0) + int(size)
+    return sizes
+
+
+def _gaps(conn: sqlite3.Connection, table: str, expected_s: float,
+          multiplier: int, window_s: float, now_ms: int,
+          limit_symbols: int, valid_only: bool) -> dict[str, Any]:
+    cutoff = now_ms - int(window_s * 1000)
+    threshold_ms = int(expected_s * multiplier * 1000)
+    where = "WHERE ts >= ?" + (" AND is_valid=1" if valid_only else "")
+    rows = conn.execute(
+        f"""
+        SELECT symbol, ts, prev FROM (
+            SELECT symbol, ts,
+                   LAG(ts) OVER (PARTITION BY symbol ORDER BY ts) AS prev
+            FROM {table} {where}
+        )
+        WHERE prev IS NOT NULL AND ts - prev > ?
+        """, (cutoff, threshold_ms)).fetchall()
+    per_symbol: dict[str, list[float]] = {}
+    for r in rows:
+        per_symbol.setdefault(r["symbol"], []).append((r["ts"] - r["prev"]) / 1000.0)
+    worst = sorted(
+        ((sym, len(g), sum(g)) for sym, g in per_symbol.items()),
+        key=lambda t: -t[2])[:limit_symbols]
+    longest = max((max(g) for g in per_symbol.values()), default=0.0)
+    return {"count": len(rows), "longest_s": longest,
+            "worst_symbols": worst, "window_s": window_s,
+            "threshold_s": threshold_ms / 1000.0,
+            "valid_only": valid_only}
+
+
+def data_quality(conn: sqlite3.Connection, db_path: str | Path,
+                 now_ms: Optional[int] = None, gap_window_s: float = 3600.0,
+                 limit_symbols: int = 10,
+                 max_dup_scan_rows: int = 2_000_000) -> dict[str, Any]:
+    """Rows per table, DB size, growth/day, gap summary, duplicate rate,
+    invalid order-book row count. Heavy checks are skipped on large tables."""
+    from config.settings import get_settings
+
+    s = get_settings()
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    counts = {t: _count(conn, t) for t in ROW_COUNT_TABLES}
+
+    size = _db_size_bytes(db_path)
+    table_bytes = _table_bytes(conn) if size <= 1_000_000_000 else {}
+
+    growth = []
+    for table in GROWTH_TABLES:
+        if counts.get(table, 0) == 0:
+            continue
+        row = conn.execute(
+            f"SELECT MIN(ts), MAX(ts) FROM {table}").fetchone()
+        if not row or row[0] is None:
+            continue
+        span_days = (row[1] - row[0]) / 86_400_000
+        if span_days < 1 / 24:  # growth/day only meaningful for span >= 1h
+            continue
+        rpd = counts[table] / span_days
+        avg_b = (table_bytes.get(table, 0) / counts[table]) if table_bytes else 0
+        growth.append({"table": table, "rows_per_day": rpd,
+                       "mb_per_day": rpd * avg_b / 1024 / 1024,
+                       "span_days": span_days})
+
+    gaps = {
+        "lbank_market": _gaps(
+            conn, "lbank_market", expected_interval_s("lbank_market", s),
+            s.gap_multiplier, gap_window_s, now_ms, limit_symbols, False)
+        if _table_exists(conn, "lbank_market") else None,
+        "lbank_orderbook": _gaps(
+            conn, "lbank_orderbook", expected_interval_s("lbank_orderbook", s),
+            s.gap_multiplier, gap_window_s, now_ms, limit_symbols, True)
+        if _table_exists(conn, "lbank_orderbook") else None,
+    }
+
+    duplicates: dict[str, Any] = {}
+    for table in ("lbank_market", "lbank_orderbook"):
+        n = counts.get(table, 0)
+        if n == 0:
+            duplicates[table] = {"duplicates": 0, "rate": 0.0, "scanned": True}
+            continue
+        if n > max_dup_scan_rows:
+            duplicates[table] = {"duplicates": None, "rate": None,
+                                 "scanned": False,
+                                 "note": f"skipped ({n} rows; UNIQUE index active)"}
+            continue
+        dup = int(conn.execute(
+            f"SELECT COUNT(*) - COUNT(DISTINCT symbol || '|' || ts) "
+            f"FROM {table}").fetchone()[0])
+        duplicates[table] = {"duplicates": dup, "rate": dup / n, "scanned": True}
+
+    book_total = counts.get("lbank_orderbook", 0)
+    invalid_books = 0
+    if _table_exists(conn, "lbank_orderbook"):
+        invalid_books = int(conn.execute(
+            "SELECT COUNT(*) FROM lbank_orderbook WHERE is_valid=0").fetchone()[0])
+
+    return {"counts": counts, "db_size_bytes": size,
+            "growth": growth, "gaps": gaps, "duplicates": duplicates,
+            "book_total": book_total, "book_invalid": invalid_books,
+            "book_valid": book_total - invalid_books,
+            "gap_window_s": gap_window_s}
+
+
+# --------------------------------------------------------------- symbols ----
+
+def _funding_label(fee_interval_s: Optional[float]) -> str:
+    if not fee_interval_s:
+        return "—"
+    hours = fee_interval_s / 3600
+    return f"{hours:g}h"
+
+
+def symbols(conn: sqlite3.Connection, search: str = "",
+            category: Optional[str] = None, limit: int = 500) -> list[dict]:
+    """Latest bulk snapshot per symbol, tagged by category, with funding
+    interval label (4h vs 8h from positionFeeTime). Bounded by `limit`."""
+    if not _table_exists(conn, "lbank_market"):
+        return []
+    latest = conn.execute("SELECT MAX(ts) FROM lbank_market").fetchone()[0]
+    if latest is None:
+        return []
+    sql = ("SELECT symbol, last_price, volume_24h, turnover_24h, funding_rate, "
+           "fee_interval_s, instrument_status, last_time_s "
+           "FROM lbank_market WHERE ts=?")
+    params: list[Any] = [latest]
+    if search.strip():
+        sql += " AND symbol LIKE ?"
+        params.append(f"%{search.strip().upper()}%")
+    sql += " ORDER BY turnover_24h DESC NULLS LAST, symbol"
+    out = []
+    for r in conn.execute(sql, params):
+        cat = classify(r["symbol"])
+        if category and category != "all" and cat != category:
+            continue
+        out.append({
+            "symbol": r["symbol"], "category": cat,
+            "last_price": r["last_price"],
+            "volume_24h": r["volume_24h"],
+            "turnover_24h": r["turnover_24h"],
+            "funding_rate": r["funding_rate"],
+            "funding_interval": _funding_label(r["fee_interval_s"]),
+            "fee_interval_s": r["fee_interval_s"],
+            "instrument_status": r["instrument_status"],
+            "last_time_s": r["last_time_s"],
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def symbol_price_series(conn: sqlite3.Connection, symbol: str,
+                        limit: int = 2000) -> list[tuple[int, float]]:
+    """Most recent `limit` price points, oldest-first for charting."""
+    if not _table_exists(conn, "lbank_market"):
+        return []
+    rows = conn.execute(
+        "SELECT ts, last_price FROM lbank_market WHERE symbol=? "
+        "AND last_price IS NOT NULL ORDER BY ts DESC LIMIT ?",
+        (symbol, limit)).fetchall()
+    return [(r["ts"], r["last_price"]) for r in reversed(rows)]
+
+
+def _parse_book_payload(payload: Optional[str]) -> tuple[list[dict], list[dict]]:
+    try:
+        data = json.loads(payload or "{}")
+    except (TypeError, ValueError):
+        return [], []
+    def levels(side: Any) -> list[dict]:
+        out = []
+        for lv in side or []:
+            if isinstance(lv, (list, tuple)) and len(lv) >= 2:
+                out.append({"price": lv[0], "volume": lv[1],
+                            "orders": lv[2] if len(lv) > 2 else None})
+            elif isinstance(lv, dict):
+                out.append({"price": lv.get("price"), "volume": lv.get("volume"),
+                            "orders": lv.get("orders")})
+        return out
+    return levels(data.get("bids")), levels(data.get("asks"))
+
+
+def latest_valid_orderbook(conn: sqlite3.Connection, symbol: str,
+                           now_ms: Optional[int] = None) -> Optional[dict]:
+    """Latest is_valid=1 snapshot only (legacy invalid rows are ignored)."""
+    if not _table_exists(conn, "lbank_orderbook"):
+        return None
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    row = conn.execute(
+        "SELECT ts, depth, best_bid, best_ask, mid, imbalance, payload "
+        "FROM lbank_orderbook WHERE symbol=? AND is_valid=1 "
+        "ORDER BY ts DESC LIMIT 1", (symbol,)).fetchone()
+    if row is None:
+        return None
+    bids, asks = _parse_book_payload(row["payload"])
+    return {"ts": row["ts"], "depth": row["depth"],
+            "best_bid": row["best_bid"], "best_ask": row["best_ask"],
+            "mid": row["mid"], "imbalance": row["imbalance"],
+            "bids": bids, "asks": asks,
+            "age_s": max(0.0, (now_ms - row["ts"]) / 1000.0)}
+
+
+def external_status(conn: sqlite3.Connection) -> dict[str, Any]:
+    """External OI/funding coverage. ALWAYS labeled as external reference —
+    NOT LBank data, and marked disabled / not live-verified."""
+    out: dict[str, Any] = {"label": EXTERNAL_LABEL, "oi_rows": 0,
+                           "funding_rows": 0, "divergence_events": 0,
+                           "by_exchange": {}, "last_oi_ts": None}
+    if _table_exists(conn, "ext_oi"):
+        out["oi_rows"] = _count(conn, "ext_oi")
+        out["last_oi_ts"] = conn.execute(
+            "SELECT MAX(ts) FROM ext_oi").fetchone()[0]
+        out["by_exchange"] = {
+            r["exchange"]: r["n"] for r in conn.execute(
+                "SELECT exchange, COUNT(*) AS n FROM ext_oi GROUP BY exchange")}
+    if _table_exists(conn, "ext_funding"):
+        out["funding_rows"] = _count(conn, "ext_funding")
+    if _table_exists(conn, "divergence_events"):
+        out["divergence_events"] = _count(conn, "divergence_events")
+    return out

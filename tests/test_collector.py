@@ -82,7 +82,7 @@ def test_run_once_persists_lbank_data(tmp_path):
     asyncio.run(collector.poll_market())
     asyncio.run(collector.poll_one_book())
     counts = collector.storage.row_counts()
-    assert counts["lbank_symbols"] == 2
+    assert counts["lbank_symbols"] == 3
     assert counts["lbank_market"] == 3
     # one round-robin book request per poll_one_book call
     assert counts["lbank_orderbook"] == 1
@@ -99,11 +99,11 @@ def test_round_robin_cycles_top_n(tmp_path):
     rows = collector.storage.conn.execute(
         "SELECT symbol FROM lbank_orderbook ORDER BY ts, rowid").fetchall()
     seen = [r[0] for r in rows]
-    # top-N by turnover from fixture: SPACE1USDT(496k) < CGPTUSDT(556k)
-    # < BIANRENSHENGUSDT(3.4M) -> descending: BIAN, CGPT, SPACE, then wrap BIAN
+    # top-N by turnover from real fixture: CGPTUSDT(445k) < SPACE1USDT(618k)
+    # < BIANRENSHENGUSDT(2.5M) -> descending: BIAN, SPACE, CGPT, then wrap BIAN
     assert seen[0] == "BIANRENSHENGUSDT"
-    assert seen[1] == "CGPTUSDT"
-    assert seen[2] == "SPACE1USDT"
+    assert seen[1] == "SPACE1USDT"
+    assert seen[2] == "CGPTUSDT"
     assert seen[3] == "BIANRENSHENGUSDT"  # wrapped -> list refreshed
     collector.storage.close()
 

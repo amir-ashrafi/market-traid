@@ -2,24 +2,31 @@
 
 All tests run OFFLINE against these fixtures only. No live API calls.
 
-## LBank (owner's gateway)
+## LBank (owner's gateway) — all four now REAL
 
-- `lbank_orderbook.json`: **REAL** raw `marketOrder` response (BTCUSDT,
-  depth=10) provided by the owner on Nov 15 2026. The PREVIOUS content of
-  this file was INVENTED (top-level `{asks, bids}` with numeric values, no
-  `{"error_code", "msg", "result", "success"}` envelope) — that invented
-  fixture made tests pass while the real parser failed in production
-  (5823 NULL-best_bid rows). Lesson recorded: fixtures for live-parsed
-  shapes must come from real responses, never hand-built ones.
-- `lbank_market_data.json`: recorded during owner-approved Stage 0 probes;
-  **corroborated by the 2.4h live run** (236,880 market rows parsed with
-  real values). A fresh raw sample would still be welcome for the audit.
-- `lbank_instrument.json`: recorded during Stage 0 probes per project notes,
-  **but not corroborated by a live run** (parser never produced quality
-  signals from it). Raw response needed to verify field mapping
-  (esp. `priceLimitUpperValue/LowerValue` semantics, tick fields).
-- `lbank_get_time.json`: recorded during Stage 0 probes; trivial envelope
-  (parser returns the raw json). A raw sample welcome but low priority.
+Raw real responses were provided by the owner on Nov 15 2026 (`~/Desktop/raw`):
+`getTime.json` complete; `instrument_head.json` and `marketData_head.json`
+truncated to 3000 chars (invalid JSON tail). Fixtures below were rebuilt as
+valid JSON from the first 2-3 COMPLETE symbol objects of those raw files.
+
+- `lbank_get_time.json`: REAL complete response — `data` is a server
+  timestamp in ms (`1794775782583`), not `{}` as the earlier invented fixture
+  claimed. Parser returns the raw json (no field extraction yet).
+- `lbank_instrument.json`: REAL excerpt, 3 complete objects (BTCUSDT, ETHUSDT,
+  SNDKUSDT), real envelope. Replaces the earlier fixture whose second object
+  (1000PEPEUSDT) was invented. VERIFIED semantics: number fields are mixed
+  string/numeric (`priceTick` numeric, `minOrderVolume` string);
+  `priceLimitUpperValue`/`priceLimitLowerValue` are FRACTIONS of the reference
+  price (BTCUSDT 0.05 = +/-5%, SNDKUSDT 0.2 = +/-20%), NOT absolute prices.
+- `lbank_market_data.json`: REAL excerpt, 3 complete objects (SPACE1USDT,
+  BIANRENSHENGUSDT, CGPTUSDT), real envelope. VERIFIED semantics:
+  `fundingRate` and `positionFeeRate` are BOTH present and equal (e.g.
+  "0.00005"; "0" for tokenized stocks); `positionFeeTime` is the funding
+  interval in seconds (14400 crypto, 28800 stocks). Values are strings;
+  `lastTime`/`nextFeeTime`/`positionFeeTime` are numeric.
+- `lbank_orderbook.json`: REAL raw `marketOrder` response (BTCUSDT, depth=10).
+  The PREVIOUS content was INVENTED (top-level `{asks, bids}`, numeric values,
+  no envelope) — root cause of 5823 NULL-best_bid rows in the first live run.
 
 ## External exchanges (NOT LIVE-VERIFIED)
 
@@ -29,10 +36,9 @@ All tests run OFFLINE against these fixtures only. No live API calls.
   this machine at build time. If live responses differ, adapters must raise
   AdapterDriftError (schema-drift health check).
 
-## Raw responses needed from the owner (parser audit, 2026-11-15)
+## Remaining verification gap
 
-1. `GET /cfd/openApi/v1/pub/instrument?productGroup=SwapU` — full body.
-2. `GET /cfd/openApi/v1/pub/marketData?productGroup=SwapU` — full body.
-3. `GET /cfd/openApi/v1/pub/getTime` — full body.
-
-(save each as a file, single gentle call each, no probing)
+`instrument` and `marketData` fixtures are now real excerpts but still
+truncated-source samples; a full untruncated body would let us verify symbol
+count and any rare-field variants. Not blocking: parsers are type-tolerant and
+field-verified against the excerpts.

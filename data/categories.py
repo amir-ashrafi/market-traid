@@ -12,6 +12,8 @@ STOCK_BASES = frozenset({
     "AAPL", "NVDA", "TSLA", "GOOG", "GOOGL", "AMZN", "META", "MSFT", "NFLX",
     "AMD", "INTC", "COIN", "MSTR", "PLTR", "SPY", "QQQ", "XLI", "BA", "DIS",
     "JPM", "BAC", "V", "MA", "KO", "PEP", "WMT", "XOM", "CVX", "PFE", "MRNA",
+    # verified from the real instrument/marketData samples (Nov 15 2026)
+    "SNDK", "SKHYNIX", "KORU", "VLO", "SLX",
 })
 
 COMMODITY_BASES = frozenset({

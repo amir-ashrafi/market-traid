@@ -31,6 +31,10 @@ def _f(v: Any) -> Optional[float]:
 
 
 def parse_instrument(raw: dict) -> SymbolInfo:
+    """Fields verified against a raw real response (Nov 15 2026). Number
+    fields arrive as MIXED types (priceTick numeric, minOrderVolume string);
+    _f accepts both. priceLimitUpperValue/LowerValue are FRACTIONS of the
+    reference price (0.05 = +/-5%, 0.2 = +/-20%), NOT absolute prices."""
     return SymbolInfo(
         symbol=str(raw["symbol"]),
         base=str(raw.get("baseCurrency", "")),
@@ -46,6 +50,12 @@ def parse_instrument(raw: dict) -> SymbolInfo:
 
 
 def parse_market(raw: dict, ts_ms: int) -> MarketSnapshot:
+    """Verified against a raw real response (Nov 15 2026): fundingRate and
+    positionFeeRate are BOTH present and equal (e.g. "0.00005", "0" for
+    tokenized stocks); positionFeeTime is the funding interval in seconds
+    (14400 crypto, 28800 stocks). Numbers are mixed string/numeric -> _f.
+    fundingRate is preferred; the "or" fallback is safe because a "0" string
+    is truthy and a numeric 0 falls through to the equal positionFeeRate."""
     return MarketSnapshot(
         symbol=str(raw["symbol"]),
         ts_ms=ts_ms,
