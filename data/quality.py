@@ -23,6 +23,73 @@ class Gap:
     to_ts_ms: int
 
 
+@dataclass(frozen=True)
+class Session:
+    """A continuous collection run: consecutive snapshots with no gap larger
+    than the session split threshold (default 10 min)."""
+    table: str
+    start_ms: int
+    end_ms: int
+    batches: int
+    rows: int
+    symbols: int
+
+    @property
+    def duration_s(self) -> float:
+        return (self.end_ms - self.start_ms) / 1000.0
+
+    @property
+    def avg_cycle_s(self) -> float:
+        if self.batches <= 1:
+            return 0.0
+        return self.duration_s / (self.batches - 1)
+
+
+def detect_sessions(conn, table: str = "lbank_market", gap_s: float = 600.0,
+                    valid_only: bool = False,
+                    since_ms: Optional[int] = None) -> list[Session]:
+    """Split the stored snapshots into continuous sessions at gaps > gap_s.
+
+    Batches are distinct `ts` values (one bulk poll = one batch). A new
+    session starts whenever the spacing between consecutive batches exceeds
+    gap_s. Sessions are returned oldest-first; a single-batch session is
+    valid (duration 0)."""
+    if table not in GAP_TABLES:
+        raise ValueError(f"table must be one of {GAP_TABLES}")
+    where = "WHERE is_valid=1" if valid_only else ""
+    if since_ms is not None:
+        where = (where + " AND" if where else "WHERE") + " ts >= ?"
+    params = (since_ms,) if since_ms is not None else ()
+    batches = conn.execute(
+        f"SELECT ts, COUNT(*) FROM {table} {where} GROUP BY ts ORDER BY ts",
+        params).fetchall()
+    if not batches:
+        return []
+    out: list[Session] = []
+    start = prev = batches[0][0]
+    rows = 0
+    n = 0
+    for ts, count in batches:
+        if ts - prev > gap_s * 1000 and n > 0:
+            out.append(_make_session(conn, table, valid_only, start, prev, n, rows))
+            start, rows, n = ts, 0, 0
+        rows += count
+        n += 1
+        prev = ts
+    out.append(_make_session(conn, table, valid_only, start, prev, n, rows))
+    return out
+
+
+def _make_session(conn, table: str, valid_only: bool, start: int, end: int,
+                  batches: int, rows: int) -> Session:
+    cond = "ts BETWEEN ? AND ?" + (" AND is_valid=1" if valid_only else "")
+    symbols = conn.execute(
+        f"SELECT COUNT(DISTINCT symbol) FROM {table} WHERE {cond}",
+        (start, end)).fetchone()[0]
+    return Session(table=table, start_ms=start, end_ms=end, batches=batches,
+                   rows=rows, symbols=int(symbols))
+
+
 def expected_interval_s(table: str, settings) -> float:
     """Per-table expected polling interval (owner-specified formulas):
     - lbank_market:    one bulk request every settings.market_interval_s
@@ -39,14 +106,28 @@ def expected_interval_s(table: str, settings) -> float:
 
 
 def detect_gaps(conn, table: str, expected_interval_s: float,
-                multiplier: int = 3, valid_only: bool = False) -> list[Gap]:
+                multiplier: int = 3, valid_only: bool = False,
+                since_ms: Optional[int] = None,
+                until_ms: Optional[int] = None) -> list[Gap]:
     """Returns detected gaps, oldest first. Uses SQL window functions.
     valid_only=True restricts analysis to is_valid=1 rows (used for
-    lbank_orderbook since legacy invalid rows are kept, not deleted)."""
+    lbank_orderbook since legacy invalid rows are kept, not deleted).
+    since_ms/until_ms bound the window (session-scoped gap analysis)."""
     if table not in GAP_TABLES:
         raise ValueError(f"table must be one of {GAP_TABLES}")
     cutoff_ms = int(expected_interval_s * multiplier * 1000)
-    where = "WHERE is_valid=1" if valid_only else ""
+    conds = []
+    params: list = []
+    if since_ms is not None:
+        conds.append("ts >= ?")
+        params.append(since_ms)
+    if until_ms is not None:
+        conds.append("ts <= ?")
+        params.append(until_ms)
+    if valid_only:
+        conds.append("is_valid=1")
+    where = ("WHERE " + " AND ".join(conds)) if conds else ""
+    params.append(cutoff_ms)
     rows = conn.execute(
         f"""
         SELECT symbol, (ts - prev_ts) AS gap_ms, prev_ts, ts FROM (
@@ -57,7 +138,7 @@ def detect_gaps(conn, table: str, expected_interval_s: float,
         WHERE prev_ts IS NOT NULL AND (ts - prev_ts) > ?
         ORDER BY symbol, ts
         """,
-        (cutoff_ms,),
+        tuple(params),
     ).fetchall()
     return [
         Gap(table=table, symbol=symbol, gap_s=gap_ms / 1000.0,

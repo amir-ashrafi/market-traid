@@ -2,61 +2,171 @@
 
 Run: .venv/bin/python report.py [--db data/bot.db]
 
-Per owner feedback (post-2.4h-live-run):
-- gaps summarized (total, worst symbols, longest) with per-table expected
-  intervals (market: mult x market_interval; orderbook: mult x N/rate);
-- growth/day only when a table's span >= 1 hour;
-- symbol category tags (crypto vs tokenized stock/commodity);
-- failed collection cycles listed with timestamps and error types;
-- disk estimate for the decoupled cadence + retention proposal.
+Sessions: the stored snapshots are split into continuous collection runs at
+gaps > 10 min. Gaps, rows/day and growth are computed ONLY over the latest
+continuous session; whole-DB totals are shown separately and are explicitly
+NOT used for those metrics (they include downtime).
+
+The report also measures and explains per-cycle coverage: how many symbols
+LBank's marketData actually returns vs how many instruments are listed, and
+whether the collector skips unchanged rows (it does not).
 """
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from pathlib import Path
 
 from config.settings import Settings, get_settings
 
+SESSION_GAP_S = 600.0  # split collection runs at gaps > 10 min
+TABLES = ("lbank_market", "lbank_orderbook", "lbank_funding")
+
+
+def _fmt_ts(ms: int | None) -> str:
+    if not ms:
+        return "—"
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime(
+        "%Y-%m-%d %H:%M:%S")
+
+
+def _fmt_dur(seconds: float) -> str:
+    if seconds >= 86400:
+        return f"{seconds / 86400:.2f}d"
+    if seconds >= 3600:
+        return f"{seconds / 3600:.2f}h"
+    if seconds >= 60:
+        return f"{seconds / 60:.1f}m"
+    return f"{seconds:.0f}s"
+
 
 def report(db_path: Path, settings: Settings | None = None) -> str:
     from data.categories import classify
-    from data.quality import detect_gaps, duplicates_in_table, expected_interval_s
+    from data.quality import (detect_gaps, detect_sessions, duplicates_in_table,
+                              expected_interval_s)
     from data.storage import Storage
 
     s = settings or get_settings()
     storage = Storage(db_path)
     try:
-        lines = ["=" * 60, "DATA-QUALITY + MAPPING REPORT (offline, from DB)",
-                 f"DB file: {db_path.resolve()}", "=" * 60, "", "Table row counts:"]
         counts = storage.row_counts()
-        for table, n in counts.items():
-            lines.append(f"  {table:20s} {n}")
+        lines = ["=" * 60, "DATA-QUALITY + MAPPING REPORT (offline, from DB)",
+                 f"DB file: {db_path.resolve()}", "=" * 60]
 
-        # --- sizes, measured rows/day + MB/day per table (span >= 1h only) ---
-        size = db_path.stat().st_size if db_path.exists() else 0
+        # ------------------------------------------------------- sessions --
+        sessions = detect_sessions(storage.conn, "lbank_market",
+                                   gap_s=SESSION_GAP_S)
+        latest = sessions[-1] if sessions else None
+        lines += ["", f"Collection sessions (split at gaps > "
+                  f"{SESSION_GAP_S / 60:.0f} min, from lbank_market batches):"]
+        if not sessions:
+            lines.append("  (no market data yet)")
+        for i, sess in enumerate(sessions, 1):
+            tag = "  <-- LATEST" if sess is latest else ""
+            lines.append(
+                f"  #{i}: {_fmt_ts(sess.start_ms)} -> {_fmt_ts(sess.end_ms)}  "
+                f"dur={_fmt_dur(sess.duration_s)}  batches={sess.batches}  "
+                f"rows={sess.rows}  symbols={sess.symbols}  "
+                f"avg_cycle={sess.avg_cycle_s:.1f}s{tag}")
+        if len(sessions) > 1:
+            lines.append("  downtime between sessions:")
+            for prev, nxt in zip(sessions, sessions[1:]):
+                gap = (nxt.start_ms - prev.end_ms) / 1000
+                lines.append(f"    {_fmt_ts(prev.end_ms)} -> "
+                             f"{_fmt_ts(nxt.start_ms)}  ({_fmt_dur(gap)})")
+
+        # ----------------------------------- latest session: rows/day+gaps --
         table_bytes = storage.table_bytes()
         avg_bytes: dict[str, float] = {}
-        for table in ("lbank_market", "lbank_orderbook", "lbank_funding"):
+        for table in TABLES:
             n = counts.get(table, 0)
             if n and table_bytes.get(table):
                 avg_bytes[table] = table_bytes[table] / n
-        lines += ["", f"DB size: {size / 1024 / 1024:.2f} MiB ({size} bytes)"]
+
+        if latest is not None:
+            days = latest.duration_s / 86400
+            rough = latest.duration_s < 3600
+            lines += ["", "Latest continuous session — rows/day, growth and "
+                      "gaps use THIS window only:"]
+            lines.append(f"  window: {_fmt_ts(latest.start_ms)} -> "
+                         f"{_fmt_ts(latest.end_ms)} "
+                         f"(span {_fmt_dur(latest.duration_s)})")
+            for table in TABLES:
+                n = storage.conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE ts BETWEEN ? AND ?",
+                    (latest.start_ms, latest.end_ms)).fetchone()[0]
+                if n == 0:
+                    continue
+                if latest.duration_s <= 0:
+                    lines.append(f"  {table}: {n} rows (single batch; "
+                                 "no rate yet)")
+                    continue
+                rpd = n / days
+                mbpd = rpd * avg_bytes.get(table, 0) / 1024 / 1024
+                note = " (span < 1h: rough)" if rough else ""
+                lines.append(f"  {table}: {n} rows in session, "
+                             f"{rpd:,.0f} rows/day, {mbpd:.2f} MiB/day{note}")
+
+            # gaps within the latest session only
+            lines += ["", "Gap summary (latest session only; flag when > "
+                      f"{s.gap_multiplier}x expected):"]
+            for table in ("lbank_market", "lbank_orderbook"):
+                expected = expected_interval_s(table, s)
+                valid_only = table == "lbank_orderbook"
+                gaps = detect_gaps(storage.conn, table, expected,
+                                   s.gap_multiplier, valid_only=valid_only,
+                                   since_ms=latest.start_ms,
+                                   until_ms=latest.end_ms)
+                lines.append(f"  [{table}] expected interval ~{expected:.0f}s, "
+                             f"threshold {expected * s.gap_multiplier:.0f}s"
+                             + (", valid rows only" if valid_only else ""))
+                if not gaps:
+                    lines.append("    (no gaps)")
+                    continue
+                worst = max(gaps, key=lambda g: g.gap_s)
+                by_symbol: dict[str, list[float]] = {}
+                for g in gaps:
+                    by_symbol.setdefault(g.symbol, []).append(g.gap_s)
+                causes = _gap_causes(storage, gaps, expected)
+                lines.append(f"    total gaps: {len(gaps)}  "
+                             f"longest: {worst.symbol} {worst.gap_s:.0f}s")
+                lines.append("    worst symbols by total gap time:")
+                for symbol, gap_list in sorted(
+                        by_symbol.items(), key=lambda kv: -sum(kv[1]))[:10]:
+                    lines.append(f"      {symbol}: {len(gap_list)} gaps, "
+                                 f"{sum(gap_list):.0f}s total")
+                lines.append(f"    causes: routine={causes['routine']} "
+                             f"downtime?={causes['downtime']} "
+                             f"error-overlap={causes['error']}")
+
+            # ---------------------------------- per-cycle coverage analysis --
+            lines += _per_cycle_analysis(storage, latest, counts, s)
+
+        # ------------------------------------------------ whole-DB totals --
+        size = db_path.stat().st_size if db_path.exists() else 0
+        lines += ["", "Whole-DB totals (include downtime — NOT used for gap / "
+                  "rows-per-day / growth metrics):"]
+        for table, n in counts.items():
+            lines.append(f"  {table:20s} {n}")
+        lines.append(f"  DB size: {size / 1024 / 1024:.2f} MiB "
+                     f"({size} bytes)")
         if table_bytes:
             lines.append("  measured per table+indexes (dbstat):")
             for table, b in sorted(table_bytes.items(), key=lambda kv: -kv[1]):
                 lines.append(f"    {table:20s} {b / 1024 / 1024:.2f} MiB")
-        for table in ("lbank_market", "lbank_orderbook", "lbank_funding"):
+        for table in TABLES:
             span = storage.time_span_ms(table)
             n = counts.get(table, 0)
             if not span or span[1] <= span[0] or n == 0:
                 continue
             days = (span[1] - span[0]) / 1000 / 86400
-            if days < 1 / 24:  # growth/day only meaningful for span >= 1 hour
+            if days < 1 / 24:  # whole-DB average only if span >= 1h
                 continue
             rpd = n / days
             mbpd = rpd * avg_bytes.get(table, 0) / 1024 / 1024
-            lines.append(f"  {table}: {rpd:,.0f} rows/day, "
-                         f"{mbpd:.2f} MiB/day measured over {days:.2f} days")
+            lines.append(f"  {table} whole-DB average: {rpd:,.0f} rows/day, "
+                         f"{mbpd:.2f} MiB/day over {days:.2f} days "
+                         "(includes downtime)")
 
         # --- disk estimate for the decoupled cadence + retention proposal ---
         lines += ["", "Disk estimate (decoupled cadence, from settings + "
@@ -64,8 +174,8 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
         n_symbols = counts.get("lbank_symbols") or 0
         est_market_rows = n_symbols * 86400 / s.market_interval_s
         rate = 1.0 / max(s.min_request_interval_s, 1e-9)
-        est_book_rows = 86400 * rate * (1 - 1 / (s.market_interval_s * rate))
-        est_book_rows = max(0.0, est_book_rows)
+        est_book_rows = max(
+            0.0, 86400 * rate * (1 - 1 / (s.market_interval_s * rate)))
         if avg_bytes.get("lbank_market"):
             lines.append(f"  lbank_market  ~{est_market_rows:,.0f} rows/day"
                          f" -> {est_market_rows * avg_bytes['lbank_market'] / 1024 / 1024:.1f} MiB/day")
@@ -83,7 +193,8 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
                      "deletes old book snapshots when set.")
 
         # --- uptime ---
-        lines += ["", "Uptime (collector cycles, from collector_health):"]
+        lines += ["", "Uptime (collector cycles, whole DB, from "
+                  "collector_health):"]
         total, ok = _cycle_stats(storage)
         if total:
             lines.append(f"  cycles: {total}  ok: {ok}  uptime: {ok / total:.1%}")
@@ -100,39 +211,9 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
         lines.append("  (historical rows may show empty detail; newer builds "
                      "log 'ExceptionType: message')")
 
-        # --- gap summary ---
-        lines += ["", "Gap summary (per table; flag when > "
-                  f"{s.gap_multiplier}x expected):"]
-        for table in ("lbank_market", "lbank_orderbook"):
-            expected = expected_interval_s(table, s)
-            valid_only = table == "lbank_orderbook"
-            gaps = detect_gaps(storage.conn, table, expected, s.gap_multiplier,
-                               valid_only=valid_only)
-            lines.append(f"  [{table}] expected interval ~{expected:.0f}s, "
-                         f"threshold {expected * s.gap_multiplier:.0f}s"
-                         + (", valid rows only" if valid_only else ""))
-            if not gaps:
-                lines.append("    (no gaps)")
-                continue
-            worst = max(gaps, key=lambda g: g.gap_s)
-            by_symbol: dict[str, list[float]] = {}
-            for g in gaps:
-                by_symbol.setdefault(g.symbol, []).append(g.gap_s)
-            causes = _gap_causes(storage, gaps, expected)
-            lines.append(f"    total gaps: {len(gaps)}  "
-                         f"longest: {worst.symbol} {worst.gap_s:.0f}s")
-            top10 = sorted(by_symbol.items(),
-                           key=lambda kv: -sum(kv[1]))[:10]
-            lines.append("    worst symbols by total gap time:")
-            for symbol, gap_list in top10:
-                lines.append(f"      {symbol}: {len(gap_list)} gaps, "
-                             f"{sum(gap_list):.0f}s total")
-            lines.append(f"    causes: routine={causes['routine']} "
-                         f"downtime?={causes['downtime']} "
-                         f"error-overlap={causes['error']}")
-
         # --- duplicates ---
-        lines += ["", "Duplicates (defensive check; inserts are UNIQUE-guarded):"]
+        lines += ["", "Duplicates (defensive check, whole DB; inserts are "
+                  "UNIQUE-guarded):"]
         for table in ("lbank_market", "lbank_orderbook"):
             dup = duplicates_in_table(storage.conn, table)
             total_rows = counts.get(table, 0)
@@ -225,6 +306,68 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
         return "\n".join(lines)
     finally:
         storage.close()
+
+
+def _per_cycle_analysis(storage, session, counts, settings) -> list[str]:
+    """Measure why per-symbol rows per cycle are lower than 'instruments'."""
+    conn = storage.conn
+    batches = session.batches
+    instruments = counts.get("lbank_symbols") or 0
+    avg_rows = session.rows / batches if batches else 0.0
+    latest_ts = session.end_ms
+    latest_batch = conn.execute(
+        "SELECT COUNT(*) FROM lbank_market WHERE ts=?", (latest_ts,)).fetchone()[0]
+    ever = conn.execute(
+        "SELECT COUNT(DISTINCT symbol) FROM lbank_market").fetchone()[0]
+    short = conn.execute(
+        "SELECT COUNT(*) FROM ("
+        "  SELECT symbol, COUNT(*) AS c FROM lbank_market "
+        "  WHERE ts BETWEEN ? AND ? GROUP BY symbol"
+        ") WHERE c < ?", (session.start_ms, session.end_ms, batches)).fetchone()[0]
+
+    missing: list[tuple[str, int | None]] = []
+    if instruments:
+        missing = [(r[0], r[1]) for r in conn.execute(
+            "SELECT s.symbol, MAX(m.ts) FROM lbank_symbols s "
+            "LEFT JOIN lbank_market m ON m.symbol = s.symbol "
+            "WHERE s.symbol NOT IN "
+            "  (SELECT symbol FROM lbank_market WHERE ts=?) "
+            "GROUP BY s.symbol ORDER BY s.symbol", (latest_ts,)).fetchall()]
+    never = [m for m in missing if m[1] is None]
+    dropped = [m for m in missing if m[1] is not None]
+
+    out = ["", "Why per-symbol rows are fewer than expected per cycle "
+           "(measured from the DB):"]
+    out.append(f"  marketData rows per cycle: {avg_rows:.1f} on average; "
+               f"{latest_batch} in the latest batch; {instruments} instruments "
+               f"listed; {ever} distinct symbols ever returned.")
+    out.append(f"  Every symbol that LBank returns is written on EVERY cycle: "
+               f"{short} symbol(s) have fewer rows than the session's "
+               f"{batches} batches. The collector does not skip unchanged rows "
+               "(marketData is a full bulk snapshot and is stored wholesale).")
+    if instruments:
+        out.append(f"  {len(missing)} listed instrument(s) are absent from the "
+                   f"latest batch: {len(never)} never returned since collection "
+                   f"began, {len(dropped)} appeared earlier but dropped out.")
+        if dropped:
+            ex = ", ".join(f"{sym} (last {_fmt_ts(ts)})" for sym, ts in dropped[:5])
+            out.append(f"  Dropped out: {ex}"
+                       + (" ..." if len(dropped) > 5 else ""))
+        out.append("  Interpretation: LBank's marketData returns only its "
+                   "active set; suspended/delisted instruments are omitted "
+                   "silently. Stored data cannot distinguish suspended vs "
+                   "delisted because needSuspend is not persisted.")
+    out.append(f"  Cycle interval measured: {session.avg_cycle_s:.1f}s "
+               f"(configured MARKET_INTERVAL_S={settings.market_interval_s}). "
+               + ("Cycles are running slower than configured."
+                  if session.avg_cycle_s > settings.market_interval_s * 1.5
+                  else "Matches the configured interval."))
+    if session.duration_s > 0:
+        expected = avg_rows * 86400 / session.avg_cycle_s if session.avg_cycle_s else 0
+        out.append(f"  Rows/day at this cadence: ~{expected:,.0f} "
+                   f"(rows/cycle x 86400/cycle_s). Whole-DB per-day averages "
+                   "are lower because sessions are separated by downtime.")
+    return out
 
 
 def _cycle_stats(storage) -> tuple[int, int]:

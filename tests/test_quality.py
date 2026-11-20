@@ -223,10 +223,8 @@ def test_collector_records_market_duplicates(tmp_path):
 def test_report_includes_new_sections(tmp_path):
     db = tmp_path / "r.db"
     storage = Storage(db)
-    # 45s gap on X (10k->55k; threshold = 3x10s = 30s); far-future row on Y
-    # -> span >= 1h for growth/day
-    storage.save_market([snap("X", 0), snap("X", 5_000),
-                         snap("X", 55_000), snap("Y", 32_000_000)])
+    # single session with a 50s gap on X (5000 -> 55000)
+    storage.save_market([snap("X", 0), snap("X", 5_000), snap("X", 55_000)])
     storage.save_orderbook(book("X", 0))
     storage.save_health("lbank.cycle", "ok", "heartbeat")
     storage.save_health("lbank.cycle", "error", "boom")
@@ -234,23 +232,25 @@ def test_report_includes_new_sections(tmp_path):
     storage.close()
     text = report_module.report(db, settings=Settings())
     assert "DB file:" in text
+    assert "Collection sessions" in text
     assert "uptime: 33.3%" in text
     assert "X: 1 gaps, 50s total" in text
     assert "boom" in text  # failed cycles listed with error type
     assert "duplicates, rate" in text
     assert "Snapshots per symbol" in text
     assert "[crypto]" in text
-    assert "rows/day" in text        # measured, span >= 1h
+    assert "rows/day" in text
     assert "Disk estimate" in text
 
 
-def test_report_growth_requires_1h_span(tmp_path):
+def test_report_marks_short_span_as_rough(tmp_path):
     db = tmp_path / "short.db"
     storage = Storage(db)
     storage.save_market([snap("X", 0), snap("X", 30_000)])  # 30s span only
     storage.close()
     text = report_module.report(db, settings=Settings())
-    assert "rows/day" not in text.split("Disk estimate")[0].split("Uptime")[0]
+    assert "(span < 1h: rough)" in text
+    assert "whole-DB average" not in text
 
 
 def test_report_categories(tmp_path):
