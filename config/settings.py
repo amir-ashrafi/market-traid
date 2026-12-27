@@ -391,6 +391,10 @@ class Settings:
     retention_gap_threshold_s: float = field(
         default_factory=lambda: _env_float(
             "RETENTION_GAP_THRESHOLD_S", 30.0))
+    # Sleep between aggregation chunks (CPU-friendliness vs collector).
+    retention_aggregate_yield_s: float = field(
+        default_factory=lambda: _env_float(
+            "RETENTION_AGGREGATE_YIELD_S", 0.2))
 
     def __post_init__(self) -> None:
         def check(cond: bool, msg: str) -> None:
@@ -545,6 +549,8 @@ class Settings:
               "RETENTION_EVENT_POST_MINUTES must be in [0, 10080]")
         check(self.retention_gap_threshold_s > 0,
               "RETENTION_GAP_THRESHOLD_S must be > 0")
+        check(0 <= self.retention_aggregate_yield_s <= 60,
+              "RETENTION_AGGREGATE_YIELD_S must be in [0, 60]")
 
     @property
     def paper_enabled(self) -> bool:

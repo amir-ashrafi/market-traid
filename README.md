@@ -35,7 +35,7 @@ cp .env.example .env   # optional; defaults are safe (external disabled)
 .venv/bin/python backtest.py --help  # filters, assumptions, sensitivity
 
 # S4.1 aggregation + retention (offline; dry-run is the default):
-.venv/bin/python retention.py aggregate --db data/bot.db
+.venv/bin/python retention.py aggregate --db data/bot.db  # incremental
 .venv/bin/python retention.py retention --db data/bot.db \
     --signals-db data/signals.db            # dry-run: deletes nothing
 .venv/bin/python retention.py retention --db data/bot.db \
@@ -278,9 +278,16 @@ hundred GB over 6 months if kept raw. S4.1 keeps the series
   lower bound — funding last/mean, sample/expected counts, gap flag,
   first/last recv ts), `book_agg_1m` (spread/depth/imbalance
   mean/min/max/last, stale fraction), and `ext_oi_agg_1m` (external
-  reference only, fresh/stale split). The builder is incremental and
-  idempotent; re-running a range never duplicates, and re-running
-  after pruning never shrinks a complete bar.
+  reference only, fresh/stale split). The builder is incremental
+  by default: a persisted per-layer watermark
+  (`aggregation_watermarks`) means steady-state runs touch only new
+  buckets plus a 2-bucket overlap, advance transactionally per
+  5-minute chunk (a killed run resumes safely), and sleep
+  `RETENTION_AGGREGATE_YIELD_S` (0.2s) between chunks under
+  `nice 10` so the collector keeps CPU. Full-history rebuild is
+  explicit only (`retention.py aggregate --full`); re-running a
+  range never duplicates, and re-running after pruning never
+  shrinks a complete bar.
 - **Pruning is explicit and verified**: `retention.py retention` is
   **dry-run by default** (read-only, deletes nothing). `--apply`
   first builds aggregates, then deletes only raw buckets whose

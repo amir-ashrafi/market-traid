@@ -1,8 +1,11 @@
 """S4.1 continuous-data retention CLI (offline; no network).
 
 Examples:
-  # Build/refresh 1m+5m aggregates (idempotent):
+  # Incremental aggregates from the persisted watermark (default;
+  # steady-state runs touch only new buckets + overlap):
   .venv/bin/python retention.py aggregate --db data/bot.db
+  # Full-history rebuild (explicit only; slow, CPU-heavy):
+  .venv/bin/python retention.py aggregate --db data/bot.db --full
 
   # Protect raw windows around shadow signals, then dry-run retention
   # (DEFAULT: deletes nothing):
@@ -25,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -56,6 +60,9 @@ def _policy(args: argparse.Namespace) -> RetentionPolicy:
                        else s.retention_raw_keep_days),
         event_pre_minutes=s.retention_event_pre_minutes,
         event_post_minutes=s.retention_event_post_minutes,
+        aggregate_yield_s=(args.yield_s if getattr(args, "yield_s", None)
+                           is not None
+                           else s.retention_aggregate_yield_s),
         market_interval_s=s.market_interval_s,
         gap_threshold_s=s.retention_gap_threshold_s,
         book_stale_after_s=s.book_stale_after_s)
@@ -80,6 +87,16 @@ def main(argv: list[str] | None = None) -> int:
                        help="ISO date/datetime or epoch ms")
     p_agg.add_argument("--end", default=None,
                        help="ISO date/datetime or epoch ms")
+    p_agg.add_argument("--full", action="store_true",
+                       help="rebuild from the earliest raw row "
+                            "(default: incremental from watermark)")
+    p_agg.add_argument("--yield-s", type=float, default=None,
+                       help="sleep between 5m chunks so aggregation "
+                            "never starves the collector "
+                            "(default RETENTION_AGGREGATE_YIELD_S=0.2)")
+    p_agg.add_argument("--nice", type=int, default=10,
+                       help="os.nice increment for aggregate "
+                            "(default 10; 0 disables)")
 
     p_ret = sub.add_parser(
         "retention", help="dry-run (default) or --apply verified pruning")
@@ -139,8 +156,14 @@ def main(argv: list[str] | None = None) -> int:
         ensure_schema(conn)
         conn.commit()
         if args.command == "aggregate":
+            if args.nice:
+                try:
+                    os.nice(args.nice)  # collector keeps CPU priority
+                except (AttributeError, OSError):
+                    pass
             result = build_aggregates(
-                conn, _parse_ts(args.start), _parse_ts(args.end), policy)
+                conn, _parse_ts(args.start), _parse_ts(args.end), policy,
+                full=args.full)
             result["event_windows"] = sync_signal_event_windows(
                 conn, signals_db, policy)
             print(json.dumps(result, indent=2, default=str))

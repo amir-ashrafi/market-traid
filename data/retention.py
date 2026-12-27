@@ -133,6 +133,31 @@ CREATE INDEX IF NOT EXISTS idx_lbank_orderbook_recv_symbol
     ON lbank_orderbook(recv_ts, symbol);
 CREATE INDEX IF NOT EXISTS idx_ext_oi_recv_symbol
     ON ext_oi(recv_ts, exchange, symbol_ext);
+-- (symbol, recv_ts) seeks: previous-row lookups per symbol and the
+-- ORDER BY symbol, recv_ts aggregation scans. Without these, the
+-- per-chunk previous-row query rescanned all history with a
+-- correlated subquery (the 45-minute full-history aggregate).
+CREATE INDEX IF NOT EXISTS idx_lbank_market_symbol_recv
+    ON lbank_market(symbol, recv_ts);
+CREATE INDEX IF NOT EXISTS idx_lbank_orderbook_symbol_recv
+    ON lbank_orderbook(symbol, recv_ts);
+-- bar_start_ts range scans (preserve-complete + coverage) cannot use
+-- the (symbol, bar_start_ts) primary keys.
+CREATE INDEX IF NOT EXISTS idx_market_bars_1m_start
+    ON market_bars_1m(bar_start_ts);
+CREATE INDEX IF NOT EXISTS idx_market_bars_5m_start
+    ON market_bars_5m(bar_start_ts);
+CREATE INDEX IF NOT EXISTS idx_book_agg_1m_start
+    ON book_agg_1m(bar_start_ts);
+CREATE INDEX IF NOT EXISTS idx_ext_oi_agg_1m_start
+    ON ext_oi_agg_1m(bar_start_ts);
+-- Incremental aggregation watermark per layer: buckets ending at or
+-- before watermark_ts are complete. Advanced transactionally with
+-- each chunk's coverage write, so a killed run resumes safely.
+CREATE TABLE IF NOT EXISTS aggregation_watermarks (
+    layer TEXT PRIMARY KEY, watermark_ts INTEGER NOT NULL,
+    updated_ts INTEGER NOT NULL
+);
 """
 
 AGGREGATE_TABLES = ("market_bars_1m", "market_bars_5m", "book_agg_1m",
@@ -149,6 +174,13 @@ class RetentionPolicy:
     market_interval_s: float = 10.0
     gap_threshold_s: float = 30.0
     book_stale_after_s: float = 90.0
+    # CPU-friendliness on the shared 1.5-CPU box: sleep this long
+    # between 5-minute chunks so aggregation never starves the
+    # collector (steady-state incremental runs are a few chunks).
+    aggregate_yield_s: float = 0.2
+    # Incremental runs rebuild this many buckets behind the watermark
+    # to absorb late/out-of-order raw rows.
+    aggregate_overlap_buckets: int = 2
 
     def __post_init__(self) -> None:
         if self.raw_keep_days <= 0:
@@ -159,6 +191,10 @@ class RetentionPolicy:
             raise ValueError("interval/gap threshold must be > 0")
         if self.book_stale_after_s <= 0:
             raise ValueError("book_stale_after_s must be > 0")
+        if self.aggregate_yield_s < 0:
+            raise ValueError("aggregate_yield_s must be >= 0")
+        if self.aggregate_overlap_buckets < 0:
+            raise ValueError("aggregate_overlap_buckets must be >= 0")
 
 
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -292,35 +328,50 @@ class _MarketBar:
             built_ts)
 
 
-def _prev_market_rows(conn: sqlite3.Connection, start_ms: int) -> dict:
-    """Last recv row per symbol before start_ms (for volume deltas)."""
+def _prev_market_rows(conn: sqlite3.Connection, start_ms: int,
+                      symbols: Optional[Iterable[str]] = None) -> dict:
+    """Last recv row per symbol before start_ms (for volume deltas).
+
+    One indexed seek per symbol on (symbol, recv_ts). The previous
+    correlated-subquery version rescanned all history for every
+    5-minute chunk — quadratic in history length and the root cause
+    of the 45-minute aggregate that starved the collector."""
     out: dict[str, tuple] = {}
     if not _table_exists(conn, "lbank_market"):
         return out
-    for symbol, ts, vol, turn in conn.execute(
-            "SELECT symbol, recv_ts, volume_24h, turnover_24h "
-            "FROM lbank_market m WHERE ts_quality='recv' "
-            "AND recv_ts IS NOT NULL AND recv_ts<? AND m.rowid = ("
-            "  SELECT rowid FROM lbank_market WHERE symbol=m.symbol "
-            "  AND ts_quality='recv' AND recv_ts IS NOT NULL AND recv_ts<? "
-            "  ORDER BY recv_ts DESC, rowid DESC LIMIT 1)",
-            (start_ms, start_ms)):
-        out[symbol] = (int(ts), vol, turn)
+    if symbols is None:
+        symbols = [r[0] for r in conn.execute(
+            "SELECT DISTINCT symbol FROM lbank_market "
+            "WHERE ts_quality='recv' AND recv_ts IS NOT NULL "
+            "AND recv_ts<?", (start_ms,))]
+    for symbol in symbols:
+        row = conn.execute(
+            "SELECT recv_ts, volume_24h, turnover_24h FROM lbank_market "
+            "WHERE symbol=? AND ts_quality='recv' AND recv_ts IS NOT NULL "
+            "AND recv_ts<? ORDER BY recv_ts DESC, rowid DESC LIMIT 1",
+            (symbol, start_ms)).fetchone()
+        if row is not None:
+            out[symbol] = (int(row[0]), row[1], row[2])
     return out
 
 
 def _build_market_bars(conn: sqlite3.Connection, width: int, table: str,
                        start_ms: int, end_ms: int,
                        policy: RetentionPolicy,
-                       built_ts: int) -> tuple[dict, list[tuple]]:
+                       built_ts: int,
+                       prev_state: Optional[dict] = None
+                       ) -> tuple[dict, list[tuple], dict]:
     """Stream recv rows ordered by (symbol, recv_ts) and return
     (stats, bar rows). READ-ONLY: rows are written by the caller in a
     separate short write transaction, so the scan never holds the WAL
     write lock against the live collector."""
     if not _table_exists(conn, "lbank_market") or \
             "recv_ts" not in _columns(conn, "lbank_market"):
-        return {"bars": 0, "source_rows": 0}, []
-    prev = _prev_market_rows(conn, start_ms)
+        return {"bars": 0, "source_rows": 0}, [], prev_state or {}
+    # prev_state is carried across chunks by the caller so history is
+    # never rescanned; only the first chunk pays the indexed seeks.
+    prev = prev_state if prev_state is not None else _prev_market_rows(
+        conn, start_ms)
     open_bars: dict[str, _MarketBar] = {}
     pending: list[tuple] = []
     bars = source = 0
@@ -350,7 +401,7 @@ def _build_market_bars(conn: sqlite3.Connection, width: int, table: str,
         prev[symbol] = (ts, vol, turn)
     for bar in open_bars.values():
         flush(bar)
-    return {"bars": bars, "source_rows": source}, pending
+    return {"bars": bars, "source_rows": source}, pending, prev
 
 
 def _preserve_complete(conn: sqlite3.Connection, table: str,
@@ -431,18 +482,31 @@ def _book_depths(payload: Optional[str]) -> tuple[float, float]:
 
 def _build_book_agg(conn: sqlite3.Connection, start_ms: int, end_ms: int,
                     policy: RetentionPolicy,
-                    built_ts: int) -> tuple[dict, list[tuple]]:
-    """Read-only like _build_market_bars: returns (stats, agg rows)."""
+                    built_ts: int,
+                    prev_state: Optional[dict] = None
+                    ) -> tuple[dict, list[tuple], dict]:
+    """Read-only like _build_market_bars: returns (stats, agg rows,
+    carried prev-ts state)."""
     if not _table_exists(conn, "lbank_orderbook") or \
             "recv_ts" not in _columns(conn, "lbank_orderbook"):
-        return {"bars": 0, "source_rows": 0}, []
-    prev_ts: dict[str, int] = {}
-    for symbol, ts in conn.execute(
-            "SELECT symbol, MAX(recv_ts) FROM lbank_orderbook "
-            "WHERE is_valid=1 AND ts_quality='recv' AND recv_ts IS NOT NULL "
-            "AND recv_ts<? GROUP BY symbol", (start_ms,)):
-        if ts is not None:
-            prev_ts[symbol] = int(ts)
+        return {"bars": 0, "source_rows": 0}, [], prev_state or {}
+    if prev_state is not None:
+        prev_ts = prev_state
+    else:
+        # Indexed per-symbol seeks (the GROUP BY MAX version scanned
+        # all book history on every chunk).
+        prev_ts = {}
+        for (symbol,) in conn.execute(
+                "SELECT DISTINCT symbol FROM lbank_orderbook "
+                "WHERE is_valid=1 AND ts_quality='recv' "
+                "AND recv_ts IS NOT NULL AND recv_ts<?", (start_ms,)):
+            row = conn.execute(
+                "SELECT MAX(recv_ts) FROM lbank_orderbook WHERE symbol=? "
+                "AND is_valid=1 AND ts_quality='recv' "
+                "AND recv_ts IS NOT NULL AND recv_ts<?",
+                (symbol, start_ms)).fetchone()
+            if row and row[0] is not None:
+                prev_ts[symbol] = int(row[0])
     open_aggs: dict[str, _BookAgg] = {}
     pending: list[tuple] = []
     bars = source = 0
@@ -517,7 +581,7 @@ def _build_book_agg(conn: sqlite3.Connection, start_ms: int, end_ms: int,
                     "imbalance": imbalance}
     for agg in open_aggs.values():
         flush(agg)
-    return {"bars": bars, "source_rows": source}, pending
+    return {"bars": bars, "source_rows": source}, pending, prev_ts
 
 
 def _upsert_book_agg(conn: sqlite3.Connection,
@@ -658,35 +722,106 @@ def _write_coverage_records(conn: sqlite3.Connection,
             "(?,?,?,?,?,?,?,?,?,?,?)", records)
 
 
+
+LAYER_WIDTHS = {"market_1m": MINUTE_MS, "market_5m": 5 * MINUTE_MS,
+                "book_1m": MINUTE_MS, "ext_oi_1m": MINUTE_MS}
+
+
+def read_watermarks(conn: sqlite3.Connection) -> dict[str, int]:
+    """Per-layer aggregation watermark (buckets ending at/before it
+    are complete). Falls back to deriving from verified coverage for
+    DBs aggregated before watermarks existed (e.g. the partially
+    built live DB): the highest verified bucket end per layer. The
+    overlap rebuild window makes that derivation safe."""
+    out: dict[str, int] = {}
+    if _table_exists(conn, "aggregation_watermarks"):
+        for layer, ts in conn.execute(
+                "SELECT layer, watermark_ts FROM aggregation_watermarks"):
+            if layer in LAYER_WIDTHS and ts is not None:
+                out[layer] = int(ts)
+    if len(out) < len(LAYER_WIDTHS) and \
+            _table_exists(conn, "aggregation_coverage"):
+        for layer, ts in conn.execute(
+                "SELECT layer, MAX(bucket_end_ts) "
+                "FROM aggregation_coverage WHERE verified=1 "
+                "GROUP BY layer"):
+            if layer in LAYER_WIDTHS and ts is not None:
+                out[layer] = max(out.get(layer, 0), int(ts))
+    if out and len(out) < len(LAYER_WIDTHS):
+        # Layers with no raw data yet (e.g. ext OI disabled) have no
+        # verified coverage; they must not force a full bootstrap.
+        # Their watermark starts at the furthest derived point —
+        # overlap rebuild covers anything that appears behind it.
+        furthest = max(out.values())
+        for layer in LAYER_WIDTHS:
+            out.setdefault(layer, furthest)
+    return out
+
+
+def _write_watermarks(conn: sqlite3.Connection, watermark_ts: int,
+                      built_ts: int) -> None:
+    """Advance every layer's watermark (never backwards). Caller owns
+    the transaction."""
+    conn.executemany(
+        "INSERT INTO aggregation_watermarks VALUES (?,?,?) "
+        "ON CONFLICT(layer) DO UPDATE SET "
+        "watermark_ts=MAX(watermark_ts, excluded.watermark_ts), "
+        "updated_ts=excluded.updated_ts",
+        [(layer, int(watermark_ts), int(built_ts))
+         for layer in LAYER_WIDTHS])
+
+
 def build_aggregates(conn: sqlite3.Connection,
                      start_ms: Optional[int] = None,
                      end_ms: Optional[int] = None,
                      policy: Optional[RetentionPolicy] = None,
-                     lock_max_wait_s: float = DEFAULT_LOCK_MAX_WAIT_S
+                     lock_max_wait_s: float = DEFAULT_LOCK_MAX_WAIT_S,
+                     full: bool = False
                      ) -> dict:
-    """Build/refresh all aggregate layers for complete buckets in
-    [start_ms, end_ms). Idempotent: re-running the same range replaces
-    bars with identical values (built_ts aside) and never duplicates.
-    Defaults: from the earliest raw recv row to the last complete
-    minute. Returns per-layer bars/source/coverage counts.
+    """Build/refresh aggregate layers for complete buckets.
 
-    Live-collector safety (the production "database is locked" bug):
-    aggregation runs as a separate process while the collector writes
-    every ~10s. Each 5-minute chunk is therefore split into phases —
-    (1) read/compute under a deferred read snapshot (WAL readers never
-    block the writer), (2) a SHORT BEGIN IMMEDIATE write transaction
-    upserting only the computed bars, (3) coverage computed read-only
-    against the just-written bars, (4) a short write transaction for
-    coverage records. The write lock is never held across a scan, and
-    lock acquisition/commit retry with bounded backoff, so collector
-    writes interleave between chunks instead of timing out. Upserts
-    are idempotent: a failure mid-range leaves earlier chunks valid
-    and a re-run completes the rest."""
+    Modes:
+    - incremental (default, start_ms=None, full=False): start from
+      the per-layer watermark minus an overlap of
+      ``aggregate_overlap_buckets`` buckets (absorbs late rows), so
+      steady-state runs touch only new data — seconds, not the
+      45-minute full-history scan that starved the collector. With
+      no watermark yet (first run) it bootstraps from the earliest
+      raw row.
+    - full=True: rebuild from the earliest raw row (explicit only).
+    - explicit start_ms: rebuild exactly [start_ms, end_ms).
+
+    The watermark advances transactionally with each 5-minute
+    chunk's coverage write, so a killed run resumes from the last
+    completed chunk (plus overlap) and never shrinks complete bars
+    (_preserve_complete). Chunks sleep ``aggregate_yield_s`` between
+    each other so the collector keeps CPU on the shared box.
+
+    Live-collector safety: each chunk is (1) read/computed under a
+    deferred WAL read snapshot (never blocks the writer), (2) a
+    SHORT BEGIN IMMEDIATE write of the bars, (3) coverage computed
+    read-only, (4) a short write of coverage + watermark. Previous-
+    row state is carried across chunks in memory (indexed seeks
+    only on the first chunk) instead of rescanning history."""
     policy = policy or RetentionPolicy()
     ensure_schema(conn, lock_max_wait_s=lock_max_wait_s)
     now_ms = int(time.time() * 1000)
     if end_ms is None:
         end_ms = _floor(now_ms, MINUTE_MS)
+    end_ms = _floor(int(end_ms), MINUTE_MS)
+    watermarks_before = read_watermarks(conn)
+    if start_ms is not None:
+        mode = "range"
+    elif full:
+        mode = "full"
+    elif len(watermarks_before) == len(LAYER_WIDTHS):
+        mode = "incremental"
+        start_ms = min(
+            watermarks_before[layer]
+            - policy.aggregate_overlap_buckets * width
+            for layer, width in LAYER_WIDTHS.items())
+    else:
+        mode = "incremental-bootstrap"
     if start_ms is None:
         starts = []
         for table in ("lbank_market", "lbank_orderbook", "ext_oi"):
@@ -699,25 +834,37 @@ def build_aggregates(conn: sqlite3.Connection,
                     starts.append(int(row[0]))
         start_ms = _floor(min(starts), 5 * MINUTE_MS) if starts else end_ms
     start_ms = _floor(int(start_ms), MINUTE_MS)
-    end_ms = _floor(int(end_ms), MINUTE_MS)
+    result_base = {"start_ms": start_ms, "end_ms": end_ms, "mode": mode,
+                   "watermarks_before": watermarks_before}
     if end_ms <= start_ms:
-        return {"start_ms": start_ms, "end_ms": end_ms, "layers": {}}
+        return {**result_base, "layers": {},
+                "watermarks_after": watermarks_before}
     built_ts = now_ms
+    # Carried previous-row state (None = pay indexed seeks once).
+    state: dict[str, Optional[dict]] = {"market": None, "book": None}
 
     def compute_range(range_start: int, range_end: int):
         """Read-only phase: stats + rows to upsert per layer."""
         layers: dict[str, dict] = {}
         writes: list[tuple[str, list[tuple]]] = []
-        layers["market_1m"], rows = _build_market_bars(
+        # 1m and 5m share the same source rows; each needs prev-state
+        # as of range_start, so hand each a copy and keep the 1m
+        # pass's end state as the carried state.
+        prev_1m = dict(state["market"]) if state["market"] else None
+        layers["market_1m"], rows, end_prev = _build_market_bars(
             conn, MINUTE_MS, "market_bars_1m", range_start, range_end,
-            policy, built_ts)
+            policy, built_ts, prev_state=prev_1m)
         writes.append(("market_bars_1m", rows))
-        layers["market_5m"], rows = _build_market_bars(
+        prev_5m = dict(state["market"]) if state["market"] else None
+        layers["market_5m"], rows, _ = _build_market_bars(
             conn, 5 * MINUTE_MS, "market_bars_5m",
-            _floor(range_start, 5 * MINUTE_MS), range_end, policy, built_ts)
+            _floor(range_start, 5 * MINUTE_MS), range_end, policy,
+            built_ts, prev_state=prev_5m)
         writes.append(("market_bars_5m", rows))
-        layers["book_1m"], rows = _build_book_agg(
-            conn, range_start, range_end, policy, built_ts)
+        state["market"] = end_prev
+        layers["book_1m"], rows, state["book"] = _build_book_agg(
+            conn, range_start, range_end, policy, built_ts,
+            prev_state=state["book"])
         writes.append(("book_agg_1m", rows))
         layers["ext_oi_1m"], rows = _build_ext_oi_agg(
             conn, range_start, range_end, built_ts)
@@ -737,10 +884,7 @@ def build_aggregates(conn: sqlite3.Connection,
                      layers: dict[str, dict]) -> list[tuple]:
         """Read-only phase: coverage records for all layers."""
         records: list[tuple] = []
-        for layer, width in (("market_1m", MINUTE_MS),
-                             ("market_5m", 5 * MINUTE_MS),
-                             ("book_1m", MINUTE_MS),
-                             ("ext_oi_1m", MINUTE_MS)):
+        for layer, width in LAYER_WIDTHS.items():
             cov_start = (_floor(range_start, 5 * MINUTE_MS)
                          if layer == "market_5m" else range_start)
             stats, layer_records = _coverage_records(
@@ -765,26 +909,20 @@ def build_aggregates(conn: sqlite3.Connection,
             except BaseException:
                 rollback_quietly(conn)
                 raise
-        # begin/commit already retry; this outer retry covers a lock
-        # error surfacing from the upserts themselves (idempotent).
         retry_locked(_run, what=what, max_wait_s=lock_max_wait_s)
 
     if conn.in_transaction:
-        # Caller owns the transaction (e.g. tests joining an outer
-        # write): single pass, caller commits.
+        # Caller owns the transaction: single pass, caller commits.
         layers, writes = compute_range(start_ms, end_ms)
         write_bars(writes)
         _write_coverage_records(
             conn, coverage_for(start_ms, end_ms, layers))
-        return {"start_ms": start_ms, "end_ms": end_ms, "layers": layers}
+        _write_watermarks(conn, end_ms, built_ts)
+        return {**result_base, "layers": layers,
+                "watermarks_after": read_watermarks(conn)}
 
     # Only 5-minute buckets that actually hold raw rows need a chunk;
-    # empty spans produce no bars and no coverage records, and
-    # skipping them keeps sparse/long ranges (e.g. apply_retention
-    # over 10 days) from degenerating into thousands of empty
-    # transactions. Legacy rows (recv_ts NULL) count too: their
-    # bucket must still get an unverified coverage record. The scan
-    # runs under one deferred read snapshot (never blocks the writer).
+    # empty spans produce no bars/coverage. Legacy rows count too.
     buckets: set[int] = set()
     scan_start = _floor(start_ms, 5 * MINUTE_MS)
     conn.execute("BEGIN")
@@ -811,45 +949,50 @@ def build_aggregates(conn: sqlite3.Connection,
 
     layers: dict[str, dict] = {}
     ordered = sorted(buckets)
+    watermark = max(watermarks_before.values(), default=0)
     for index, bucket in enumerate(ordered):
         chunk_start = max(bucket, start_ms)
         chunk_end = min(bucket + 5 * MINUTE_MS, end_ms)
         if chunk_end <= chunk_start:
             continue
-        # Phase 1: read/compute under a deferred snapshot.
         conn.execute("BEGIN")
         try:
             chunk_layers, writes = compute_range(chunk_start, chunk_end)
         finally:
             rollback_quietly(conn)
-        # Phase 2: short write transaction (bars only).
         if any(rows for _table, rows in writes):
             short_write(f"aggregate bars @{chunk_start}",
                         lambda writes=writes: write_bars(writes))
-        # Phase 3+4: coverage read-only, then short write.
         conn.execute("BEGIN")
         try:
             records = coverage_for(chunk_start, chunk_end, chunk_layers)
         finally:
             rollback_quietly(conn)
-        if records:
-            short_write(f"aggregate coverage @{chunk_start}",
-                        lambda records=records:
-                        _write_coverage_records(conn, records))
+        # Coverage + watermark advance atomically: a kill between
+        # chunks resumes exactly here (plus overlap rebuild).
+        def _coverage_and_watermark(records=records,
+                                    chunk_end=chunk_end) -> None:
+            _write_coverage_records(conn, records)
+            _write_watermarks(conn, chunk_end, built_ts)
+        short_write(f"aggregate coverage @{chunk_start}",
+                    _coverage_and_watermark)
+        watermark = max(watermark, chunk_end)
         for layer, stats in chunk_layers.items():
             total = layers.setdefault(layer, {})
             for key, value in stats.items():
                 total[key] = total.get(key, 0) + value
-        if index + 1 < len(ordered) and sum(
-                stats.get("source_rows", 0)
-                for stats in chunk_layers.values()):
-            time.sleep(0.1)  # yield the writer slot to the collector
+        if index + 1 < len(ordered) and policy.aggregate_yield_s:
+            time.sleep(policy.aggregate_yield_s)
+    if watermark < end_ms:
+        # Trailing empty span: nothing to build, safe to advance.
+        short_write("aggregate watermark",
+                    lambda: _write_watermarks(conn, end_ms, built_ts))
     if not layers:
         layers = {layer: {"bars": 0, "source_rows": 0, "buckets": 0,
                           "verified_buckets": 0}
-                  for layer in ("market_1m", "market_5m", "book_1m",
-                                "ext_oi_1m")}
-    return {"start_ms": start_ms, "end_ms": end_ms, "layers": layers}
+                  for layer in LAYER_WIDTHS}
+    return {**result_base, "layers": layers,
+            "watermarks_after": read_watermarks(conn)}
 
 
 # ------------------------------------------------------- event protection --
@@ -1062,8 +1205,7 @@ def apply_retention(conn: sqlite3.Connection,
                 "WHERE recv_ts IS NOT NULL").fetchone()
             if row and row[0] is not None:
                 starts.append(int(row[0]))
-    aggregate = (build_aggregates(
-        conn, _floor(min(starts), 5 * MINUTE_MS), cutoff, policy)
+    aggregate = (build_aggregates(conn, None, cutoff, policy)
         if starts and min(starts) < cutoff else
         {"start_ms": cutoff, "end_ms": cutoff, "layers": {}})
     deleted: dict[str, int] = {}
