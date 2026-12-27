@@ -341,6 +341,7 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
 
         lines += _external_summary(storage)
         lines += _shadow_summary(db_path, s)
+        lines += _backtest_summary(db_path, s)
         lines += ["", "NOTE: ext_* tables are 'external reference — NOT LBank data'.",
                   "NOTE: S2.2 two-tier book cadence at defaults is ~6.7s for "
                   "hot symbols and ~44.4s for baseline symbols inside a "
@@ -610,4 +611,26 @@ def _shadow_summary(db_path: Path, settings) -> list[str]:
                    f"net_pnl_modeled=${stats['net_pnl_usd']:.2f}")
     out.append(f"  risk verdicts: {s['risk_verdicts']}")
     out.append(f"  signal status: {s['signal_status']}")
+    return out
+
+
+def _backtest_summary(db_path: Path, settings) -> list[str]:
+    """Latest S4 backtest from signals.db (read-only)."""
+    from dashboard.queries import backtest_status
+    signals_db = settings.signals_db_path or str(
+        Path(db_path).with_name("signals.db"))
+    bt = backtest_status(signals_db)
+    out = ["", "Backtest (S4, offline replay; nothing executes; "
+           "assumptions labeled):"]
+    if not bt["available"]:
+        out.append("  (no stored backtest run; see backtest.py --help)")
+        return out
+    m = bt["metrics"]
+    out.append(f"  run={bt['run_id']} trades={m.get('trades')} "
+               f"win_rate={m.get('win_rate')} "
+               f"net_pnl_modeled=${m.get('net_pnl_usd', 0):.2f} "
+               f"max_drawdown=${m.get('max_drawdown_usd', 0):.2f} "
+               f"tiny_sample={m.get('tiny_sample')}")
+    for warning in bt["quality_warnings"]:
+        out.append(f"  WARNING: {warning}")
     return out

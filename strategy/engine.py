@@ -238,7 +238,8 @@ class ShadowSignalEngine:
         s = self.s
         spread_bps = f.spread_bps if f.spread_bps is not None \
             else s.shadow_pessimistic_spread_bps
-        funding = abs(f.funding_rate or 0.0) * (s.shadow_timeout_s / 28_800.0)
+        funding = (abs(f.funding_rate or 0.0) * s.shadow_funding_mult
+                   * (s.shadow_timeout_s / 28_800.0))
         return (2 * s.shadow_taker_fee_rate
                 + 2 * s.shadow_slippage_bps / 10_000.0
                 + spread_bps / 10_000.0 + funding)
@@ -450,7 +451,7 @@ class ShadowSignalEngine:
         interval = p.fee_interval_s or 28_800
         held_frac = max(0.0, (ts_ms - p.entry_ts_ms) / 1000.0) / interval
         p.funding_usd = sign * (p.funding_rate_at_entry or 0.0) \
-            * held_frac * p.notional_usd
+            * self.s.shadow_funding_mult * held_frac * p.notional_usd
         p.net_pnl = p.gross_pnl - p.fees_usd - p.funding_usd
         day = ts_ms // 86_400_000
         self._daily_pnl[day] = self._daily_pnl.get(day, 0.0) + p.net_pnl

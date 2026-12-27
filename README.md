@@ -26,6 +26,13 @@ cp .env.example .env   # optional; defaults are safe (external disabled)
 # Data-quality + mapping report (offline, from the stored DB):
 .venv/bin/python report.py            # or: report.py --db data/bot.db
 
+# S4 backtest (offline replay of stored data; nothing executes):
+.venv/bin/python backtest.py --db data/bot.db \
+    --start 2026-12-01 --end 2026-12-20 \
+    --out-json data/backtest.json \
+    --equity-csv data/equity.csv --trades-csv data/trades.csv
+.venv/bin/python backtest.py --help  # filters, assumptions, sensitivity
+
 # Read-only dashboard (data health only; no trading controls, no live calls):
 .venv/bin/pip install streamlit       # if missing
 .venv/bin/streamlit run dashboard/app.py
@@ -182,6 +189,54 @@ later paper stage.
   deterministically (the S4 backtest foundation).
 - Dashboard page 6 and `report.py` show shadow signals, open shadow
   positions, per-hypothesis stats and risk vetoes, read-only.
+
+## Backtest + calibration (S4)
+
+`backtest.py` replays stored recv-stamped rows through the identical
+S3 engine path, streaming from SQLite (read-only, no live requests,
+nothing executes). **Until real data is collected this is
+synthetic-validation only** — the machinery is tested on synthetic
+fixtures, and any numbers from a tiny/short dataset are flagged, not
+presented as evidence of edge.
+
+- **No look-ahead**: decisions use `recv_ts` only. Legacy
+  request-start rows are excluded by default; `--include-legacy-lag-ms`
+  admits them only lagged conservatively, recorded as an assumption.
+  Categories/metadata come from append-only `symbol_history` as-of
+  each event, so delisted symbols still trade while present
+  (survivorship-safe).
+- **Honest metrics**, net of modeled fees/slippage/funding, all
+  signals kept (vetoed/cost-rejected/losing included): net PnL,
+  return, win rate, profit factor, max drawdown, daily-return Sharpe
+  (sqrt(365), with sample-size caveat), fee/slippage/funding impact,
+  expectancy and R-multiple distribution, per-hypothesis
+  (momentum vs fade) / symbol / category / signal-type stats,
+  veto/cost-reject counts, exposure/time-in-market, and an exportable
+  equity curve (`--equity-csv`, `--trades-csv`, `--out-json`).
+  Open positions at range end are mark-to-market separately, never
+  counted as wins/losses.
+- **Assumptions are labeled**: `--fee-mult`, `--slippage-mult`,
+  `--funding-mult` scale modeled costs (fee tier still unconfirmed);
+  `--sensitivity fee=0.5,1,2` reruns one-at-a-time variations.
+  Selecting parameters on the test split is overfitting and the
+  report says so.
+- **Walk-forward**: train/validation/test splits by time with an
+  embargo (`BACKTEST_EMBARGO_S`, default 1h = shadow timeout) so
+  labels cannot leak; `--walk-forward-folds N` adds expanding-window
+  folds. Sample sizes and tiny-sample flags
+  (`BACKTEST_MIN_TRADES`, default 30) accompany every split.
+- **Calibration**: Platt scaling and isotonic regression map
+  `rule_score` to P(net win), fit on the train split only and
+  evaluated on validation/test (Brier score vs raw score, reliability
+  bins). Calibrated probabilities are stored in their own
+  `calibrated_probabilities` table when `--signals-db` is given;
+  raw `rule_score` is never overwritten.
+- **Data-quality gate**: coverage, per-symbol gaps, stale/missing
+  book fraction at market snapshots, legacy share, external-OI
+  quality, and symbol-history/survivorship summary are reported with
+  warnings before any metric is trusted.
+- Dashboard shadow page and `report.py` show the latest stored
+  backtest run read-only.
 
 ## Order-book resolution limit (read before using pump/dump signals)
 

@@ -466,3 +466,47 @@ def shadow_status(signals_db_path: str | Path) -> dict[str, Any]:
         return out
     finally:
         conn.close()
+
+
+def backtest_status(signals_db_path: str | Path) -> dict[str, Any]:
+    """Latest S4 backtest summary (read-only). Synthetic-validation
+    only until real data is collected; assumptions stay labeled."""
+    out: dict[str, Any] = {
+        "available": False, "run_id": None, "created_ts": None,
+        "assumptions": {}, "metrics": {}, "quality_warnings": [],
+        "calibration_models": [],
+        "note": "S4 offline replay; nothing executes; fees/slippage/"
+                "funding are assumptions; tiny samples prove nothing",
+    }
+    path = Path(signals_db_path)
+    if not path.exists():
+        return out
+    conn = connect_ro(path)
+    try:
+        if not _table_exists(conn, "backtest_runs"):
+            return out
+        row = conn.execute(
+            "SELECT run_id, created_ts, config_json, metrics_json, "
+            "quality_json FROM backtest_runs "
+            "ORDER BY created_ts DESC LIMIT 1").fetchone()
+        if row is None:
+            return out
+        out["available"] = True
+        out["run_id"] = row["run_id"]
+        out["created_ts"] = row["created_ts"]
+        out["assumptions"] = json.loads(row["config_json"] or "{}")
+        out["metrics"] = json.loads(row["metrics_json"] or "{}")
+        quality = json.loads(row["quality_json"] or "{}")
+        out["quality_warnings"] = quality.get("warnings", [])
+        if _table_exists(conn, "calibration_models"):
+            out["calibration_models"] = [
+                {"model_id": r["model_id"], "method": r["method"],
+                 "train_start_ts": r["train_start_ts"],
+                 "train_end_ts": r["train_end_ts"]}
+                for r in conn.execute(
+                    "SELECT model_id, method, train_start_ts, "
+                    "train_end_ts FROM calibration_models "
+                    "WHERE run_id=? ORDER BY method", (row["run_id"],))]
+        return out
+    finally:
+        conn.close()

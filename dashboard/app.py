@@ -115,6 +115,11 @@ def q_shadow(signals_db: str) -> dict:
     return queries.shadow_status(signals_db)
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def q_backtest(signals_db: str) -> dict:
+    return queries.backtest_status(signals_db)
+
+
 def _open_or_stop(db: str) -> bool:
     if not Path(db).exists():
         st.error(f"Database not found: `{db}`. Run the collector first "
@@ -387,6 +392,26 @@ def page_shadow() -> None:
                      use_container_width=True, hide_index=True)
     st.caption(f"Risk verdicts: {s['risk_verdicts']} · "
                f"Signal status: {s['signal_status']}")
+    st.subheader("Latest backtest (S4, offline replay)")
+    bt = q_backtest(signals_db)
+    if not bt["available"]:
+        st.info("No backtest run stored yet — run "
+                "`.venv/bin/python backtest.py --db data/bot.db "
+                "--signals-db data/signals.db`.")
+        return
+    m = bt["metrics"]
+    b1, b2, b3, b4 = st.columns(4)
+    b1.metric("Backtest trades", f"{m.get('trades', 0):,}")
+    b2.metric("Win rate", f"{(m.get('win_rate') or 0):.1%}")
+    b3.metric("Net PnL (modeled $)", f"{m.get('net_pnl_usd', 0):,.2f}")
+    b4.metric("Max drawdown $", f"{m.get('max_drawdown_usd', 0):,.2f}")
+    if m.get("tiny_sample"):
+        st.warning(m.get("sample_note", "Tiny sample."))
+    for warning in bt["quality_warnings"]:
+        st.warning(warning)
+    st.caption(f"Run {bt['run_id']} · calibration models: "
+               f"{[c['method'] for c in bt['calibration_models']]} · "
+               f"{bt['note']}")
 
 
 PAGES = {

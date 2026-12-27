@@ -62,6 +62,21 @@ CREATE TABLE IF NOT EXISTS fills (
     fill_id TEXT PRIMARY KEY, order_id TEXT, symbol TEXT, qty REAL,
     price REAL, fee_usd REAL, ts INTEGER
 );
+-- S4 backtest/calibration results. Calibrated probabilities live in
+-- their own table and NEVER overwrite signals.rule_score/probability.
+CREATE TABLE IF NOT EXISTS backtest_runs (
+    run_id TEXT PRIMARY KEY, created_ts INTEGER, config_json TEXT,
+    metrics_json TEXT, quality_json TEXT, note TEXT
+);
+CREATE TABLE IF NOT EXISTS calibration_models (
+    model_id TEXT PRIMARY KEY, run_id TEXT, method TEXT,
+    train_start_ts INTEGER, train_end_ts INTEGER,
+    params_json TEXT, metrics_json TEXT
+);
+CREATE TABLE IF NOT EXISTS calibrated_probabilities (
+    model_id TEXT, signal_id TEXT, probability REAL,
+    PRIMARY KEY (model_id, signal_id)
+);
 """
 
 
@@ -155,6 +170,37 @@ class SignalsStore:
             "WHERE closed_ts>=? AND closed_ts<?",
             (start_ms, end_ms)).fetchone()
         return float(row[0])
+
+    def save_backtest_result(self, run_id: str, config: dict,
+                             metrics: dict, quality: dict,
+                             note: str = "") -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO backtest_runs VALUES (?,?,?,?,?,?)",
+            (run_id, int(time.time() * 1000),
+             json.dumps(config, sort_keys=True, default=str),
+             json.dumps(metrics, sort_keys=True, default=str),
+             json.dumps(quality, sort_keys=True, default=str), note))
+        self.conn.commit()
+
+    def save_calibration(self, model_id: str, run_id: str, method: str,
+                         train_start_ts: Optional[int],
+                         train_end_ts: Optional[int], params: dict,
+                         metrics: dict,
+                         probabilities: dict[str, float]) -> None:
+        """Store a calibration model + per-signal probabilities in
+        their own tables; raw rule_score is never overwritten."""
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO calibration_models "
+                "VALUES (?,?,?,?,?,?,?)",
+                (model_id, run_id, method, train_start_ts, train_end_ts,
+                 json.dumps(params, sort_keys=True, default=str),
+                 json.dumps(metrics, sort_keys=True, default=str)))
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO calibrated_probabilities "
+                "VALUES (?,?,?)",
+                [(model_id, sid, float(prob))
+                 for sid, prob in sorted(probabilities.items())])
 
     def summary(self) -> dict:
         q = self.conn.execute

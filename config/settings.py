@@ -254,6 +254,21 @@ class Settings:
             "SHADOW_PESSIMISTIC_SPREAD_BPS", 10.0))
     shadow_cost_buffer_mult: float = field(
         default_factory=lambda: _env_float("SHADOW_COST_BUFFER_MULT", 1.5))
+    # S4 sensitivity knob: scales modeled funding cost/credit. 1.0 is the
+    # base assumption; backtest sensitivity runs vary it explicitly.
+    shadow_funding_mult: float = field(
+        default_factory=lambda: _env_float("SHADOW_FUNDING_MULT", 1.0))
+
+    # --- S4 backtest / calibration (offline replay; nothing executes) ---
+    # Conclusions below this many closed trades are flagged tiny-sample.
+    backtest_min_trades: int = field(
+        default_factory=lambda: _env_int("BACKTEST_MIN_TRADES", 30))
+    # Embargo between walk-forward train/validation/test splits. Default
+    # covers the 1h shadow timeout so labels cannot leak across splits.
+    backtest_embargo_s: float = field(
+        default_factory=lambda: _env_float("BACKTEST_EMBARGO_S", 3600.0))
+    backtest_calibration_bins: int = field(
+        default_factory=lambda: _env_int("BACKTEST_CALIBRATION_BINS", 10))
 
     # --- data quality (Stage 1 additions) ---
     # Decoupled loops: marketData is ONE bulk request every market_interval_s;
@@ -383,6 +398,14 @@ class Settings:
               "SHADOW_PESSIMISTIC_SPREAD_BPS must be >= 0")
         check(self.shadow_cost_buffer_mult >= 1.0,
               "SHADOW_COST_BUFFER_MULT must be >= 1")
+        check(self.shadow_funding_mult >= 0,
+              "SHADOW_FUNDING_MULT must be >= 0")
+        check(self.backtest_min_trades >= 1,
+              "BACKTEST_MIN_TRADES must be >= 1")
+        check(self.backtest_embargo_s >= 0,
+              "BACKTEST_EMBARGO_S must be >= 0")
+        check(2 <= self.backtest_calibration_bins <= 50,
+              "BACKTEST_CALIBRATION_BINS must be in [2, 50]")
         check(self.orderbook_retention_s >= 0, "ORDERBOOK_RETENTION_S must be >= 0")
         check(self.retention_full_days >= 0, "RETENTION_FULL_DAYS must be >= 0")
 

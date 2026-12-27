@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
-from typing import Iterable, Optional, Union
+from typing import Callable, Iterable, Optional, Union
 
 from config.settings import Settings
 from data.models import (ExtOIPoint, MarketSnapshot, OrderBookLevel,
@@ -30,6 +30,64 @@ def _event_key(ev: Event) -> tuple[int, int, str]:
     return (ev.recv_ts_ms or ev.ts_ms, 2, ev.symbol)
 
 
+def event_ts_ms(ev: Event) -> int:
+    """Availability clock: receive time, never request start."""
+    return ev.recv_ts_ms or ev.ts_ms
+
+
+def event_symbol(ev: Event) -> str:
+    if isinstance(ev, ExtOIPoint):
+        return ev.symbol_lbank or ""
+    return ev.symbol
+
+
+def replay_ordered_events(
+    events: Iterable[Event],
+    settings: Settings,
+    store: Optional[SignalsStore] = None,
+    run_id: str = "replay",
+    categories: Optional[dict[str, str]] = None,
+    before_event: Optional[Callable[[Event, ShadowSignalEngine], None]] = None,
+) -> ShadowSignalEngine:
+    """Stream ALREADY recv-time-ordered events through a fresh engine.
+
+    Market snapshots sharing a receive timestamp are fed as one batch
+    (the engine sorts symbols deterministically), matching the live
+    collector path. ``before_event`` lets the S4 backtest apply
+    point-in-time symbol_history categories as time advances. Memory
+    is O(batch), not O(history): no full-history rescans per event.
+    """
+    engine = ShadowSignalEngine(settings, store=store, run_id=run_id,
+                                categories=categories)
+    batch: list[MarketSnapshot] = []
+    batch_ts: Optional[int] = None
+
+    def flush() -> None:
+        nonlocal batch, batch_ts
+        if batch:
+            engine.on_market_batch(batch)
+            batch = []
+            batch_ts = None
+
+    for ev in events:
+        if before_event is not None:
+            before_event(ev, engine)
+        if isinstance(ev, MarketSnapshot):
+            ts = event_ts_ms(ev)
+            if batch and ts != batch_ts:
+                flush()
+            batch.append(ev)
+            batch_ts = ts
+        elif isinstance(ev, OrderBookSnapshot):
+            flush()
+            engine.on_book(ev)
+        else:
+            flush()
+            engine.on_external_oi([ev])
+    flush()
+    return engine
+
+
 def replay_events(
     events: Iterable[Event],
     settings: Settings,
@@ -38,28 +96,10 @@ def replay_events(
     categories: Optional[dict[str, str]] = None,
 ) -> ShadowSignalEngine:
     """Feed events through a fresh engine; returns it for inspection."""
-    engine = ShadowSignalEngine(settings, store=store, run_id=run_id,
-                                categories=categories)
     ordered = sorted(events, key=_event_key)
-    i = 0
-    while i < len(ordered):
-        ev = ordered[i]
-        if isinstance(ev, MarketSnapshot):
-            ts = ev.recv_ts_ms or ev.ts_ms
-            batch = []
-            while i < len(ordered) and isinstance(
-                    ordered[i], MarketSnapshot) and \
-                    (ordered[i].recv_ts_ms or ordered[i].ts_ms) == ts:
-                batch.append(ordered[i])
-                i += 1
-            engine.on_market_batch(batch)
-        elif isinstance(ev, OrderBookSnapshot):
-            engine.on_book(ev)
-            i += 1
-        else:
-            engine.on_external_oi([ev])
-            i += 1
-    return engine
+    return replay_ordered_events(
+        ordered, settings, store=store, run_id=run_id,
+        categories=categories)
 
 
 def load_events(db_path: Path | str,
