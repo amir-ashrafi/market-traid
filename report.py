@@ -216,11 +216,13 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
         else:
             lines.append("  (no measurable latest session yet; run the "
                          "collector to get measured rates)")
-        lines.append("  Retention proposal (configurable, default OFF): "
-                     "RETENTION_FULL_DAYS>0 keeps full resolution for N days, "
-                     "then downsamples market/orderbook/funding to the last "
-                     "row per (symbol, minute); ORDERBOOK_RETENTION_S raw-"
-                     "deletes old book snapshots when set.")
+        lines.append("  Retention (S4.1): raw recv rows kept "
+                     f"{s.retention_raw_keep_days:g} days by default "
+                     "(RETENTION_RAW_KEEP_DAYS), 1m/5m aggregates and "
+                     "protected event windows kept indefinitely. Pruning "
+                     "is explicit via retention.py (dry-run default, "
+                     "verified aggregates only); the collector never "
+                     "deletes data.")
 
         # --- uptime ---
         lines += ["", "Uptime (collector cycles, whole DB, from "
@@ -296,6 +298,7 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
 
         lines += _book_age_summary(storage, s)
         lines += _symbol_history_summary(storage)
+        lines += _continuity_summary(storage)
 
         # --- snapshots per symbol with category tags ---
         for table in ("lbank_market", "lbank_orderbook"):
@@ -396,6 +399,45 @@ def _symbol_history_summary(storage) -> list[str]:
         f"{_fmt_ts(cov['last_valid_from_ts'])}; quality={cov['quality']}")
     out.append("  Point-in-time lookup uses valid_from<=as_of; legacy "
                "seeds are marked legacy_seed_unknown_start.")
+    return out
+
+
+def _continuity_summary(storage) -> list[str]:
+    """S4.1 continuity layers + storage by table (read-only)."""
+    from data.retention import continuity_report
+
+    out = ["", "Continuity / retention layers (S4.1; raw recent + "
+           "1m/5m aggregates indefinite + protected event windows):"]
+    rep = continuity_report(storage.conn, days=7)
+    for layer, info in rep["layers"].items():
+        per_day = info.get("per_day") or []
+        latest_cov = (f"{per_day[-1]['bucket_coverage']:.1%}"
+                      if per_day else "—")
+        out.append(
+            f"  {layer:12s} rows={info['rows']} symbols={info['symbols']} "
+            f"{_fmt_ts(info['first_ts'])} -> {_fmt_ts(info['last_ts'])} "
+            f"gap_bars={info['gap_bars']} "
+            f"latest_day_bucket_coverage={latest_cov}")
+    out.append(
+        f"  protected_event_windows={rep['protected_event_windows']} "
+        f"db={rep['bytes']['db_bytes'] / 1024 / 1024:.2f} MiB "
+        f"freelist={rep['bytes']['freelist_bytes'] / 1024 / 1024:.2f} MiB")
+    table_bytes = rep["bytes"].get("table_bytes") or {}
+    if table_bytes:
+        out.append("  storage by table+indexes (dbstat, top 12):")
+        for name, size in sorted(table_bytes.items(),
+                                 key=lambda kv: -kv[1])[:12]:
+            out.append(f"    {name:28s} {size / 1024 / 1024:.2f} MiB")
+    if rep["worst_symbol_gaps"]:
+        out.append("  worst per-symbol 1m-bar gaps:")
+        for gap in rep["worst_symbol_gaps"][:10]:
+            out.append(
+                f"    {gap['symbol']}: missing={gap['missing_bars']} "
+                f"of {gap['expected_bars']} bars "
+                f"(coverage {gap['coverage']:.1%}, "
+                f"gap_flag_bars={gap['gap_flag_bars']})")
+    out.append("  Aggregates are analysis/ML features, not ticks; "
+               "backtests replay raw recv rows only.")
     return out
 
 

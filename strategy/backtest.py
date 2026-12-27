@@ -507,6 +507,36 @@ def data_quality_report(db_path: Path | str, config: BacktestConfig,
                 f"{market_legacy} legacy request-start market rows in "
                 "range; excluded unless include_legacy_lag_ms is set")
 
+        # S4.1 aggregate-only guard: 1m/5m bars are analysis/ML
+        # features, NOT ticks. If the range has bars whose raw rows
+        # were pruned (or never collected), say so loudly instead of
+        # silently backtesting on bars as if they were snapshots.
+        agg_bars = agg_minutes = raw_minutes = 0
+        if "market_bars_1m" in tables:
+            where, params = range_where("bar_start_ts")
+            agg_bars = count(
+                f"SELECT COUNT(*) FROM market_bars_1m WHERE 1=1{where}",
+                params)
+            agg_minutes = count(
+                "SELECT COUNT(DISTINCT bar_start_ts) FROM market_bars_1m "
+                f"WHERE 1=1{where}", params)
+        if agg_bars and "lbank_market" in tables and \
+                "recv_ts" in _columns(conn, "lbank_market"):
+            where, params = range_where("recv_ts")
+            raw_minutes = count(
+                "SELECT COUNT(DISTINCT (recv_ts/60000)*60000) "
+                "FROM lbank_market WHERE ts_quality='recv' "
+                f"AND recv_ts IS NOT NULL{where}", params)
+        out["market_bars_1m_in_range"] = agg_bars
+        out["aggregate_minutes_in_range"] = agg_minutes
+        out["raw_minutes_in_range"] = raw_minutes
+        if agg_bars and (market_recv == 0 or agg_minutes > raw_minutes):
+            warnings.append(
+                "range contains 1m aggregates without matching raw "
+                "recv rows (pruned by retention or never collected); "
+                "backtest replays raw rows only and does NOT treat "
+                "bars as ticks — results cover the raw sub-range only")
+
         # gaps + book staleness at market snapshots, one streaming pass
         gap_threshold_ms = int(settings.shadow_max_gap_s * 1000)
         gaps = 0

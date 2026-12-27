@@ -102,6 +102,7 @@ class Collector:
         self._gap_tracker.seed(storage.conn, "lbank_market")
         self._gap_tracker.seed(storage.conn, "lbank_orderbook",
                                valid_only=True)
+        self._legacy_retention_warned = False
         # external service state (S2.1)
         self._external_lock = asyncio.Lock()
         self._mapping_built_mono: Optional[float] = None
@@ -670,23 +671,20 @@ class Collector:
         now_ms = int(time.time() * 1000)
         quality_rows: list[tuple[str, str, float, str]] = []
         with self.storage.transaction():
-            # raw-delete retention (default OFF)
-            if self.settings.orderbook_retention_s > 0:
-                deleted = self.storage.compact_orderbook(
-                    now_ms - int(self.settings.orderbook_retention_s * 1000))
-                if deleted:
-                    quality_rows.append(
-                        ("retention", "orderbook_deleted", deleted, ""))
-            # downsample retention (default OFF): older than N days -> 1/min
-            if self.settings.retention_full_days > 0:
-                cutoff = now_ms - int(
-                    self.settings.retention_full_days * 86400 * 1000)
-                for table in ("lbank_market", "lbank_orderbook",
-                              "lbank_funding"):
-                    deleted = self.storage.downsample_table(table, cutoff)
-                    if deleted:
-                        quality_rows.append(
-                            ("retention", f"{table}_downsampled", deleted, ""))
+            # S4.1: the collector NEVER deletes data. Pre-S4.1 retention
+            # settings are deprecated/ignored; pruning is explicit via
+            # retention.py (verified aggregates, dry-run default).
+            if (self.settings.orderbook_retention_s > 0
+                    or self.settings.retention_full_days > 0) \
+                    and not self._legacy_retention_warned:
+                self._legacy_retention_warned = True
+                log.warning(
+                    "ORDERBOOK_RETENTION_S/RETENTION_FULL_DAYS are "
+                    "deprecated and ignored; use retention.py "
+                    "(aggregate-then-prune, dry-run default)")
+                quality_rows.append(
+                    ("retention", "legacy_settings_ignored", 1,
+                     "use retention.py"))
             if self._book_scheduler:
                 statuses = self.book_schedule_status(now_ms)
                 fresh = sum(1 for st in statuses if not st.stale)

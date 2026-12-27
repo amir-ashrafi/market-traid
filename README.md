@@ -33,6 +33,14 @@ cp .env.example .env   # optional; defaults are safe (external disabled)
     --equity-csv data/equity.csv --trades-csv data/trades.csv
 .venv/bin/python backtest.py --help  # filters, assumptions, sensitivity
 
+# S4.1 aggregation + retention (offline; dry-run is the default):
+.venv/bin/python retention.py aggregate --db data/bot.db
+.venv/bin/python retention.py retention --db data/bot.db \
+    --signals-db data/signals.db            # dry-run: deletes nothing
+.venv/bin/python retention.py retention --db data/bot.db \
+    --signals-db data/signals.db --apply    # prune verified raw only
+.venv/bin/python retention.py coverage --db data/bot.db --days 30
+
 # Read-only dashboard (data health only; no trading controls, no live calls):
 .venv/bin/pip install streamlit       # if missing
 .venv/bin/streamlit run dashboard/app.py
@@ -238,6 +246,52 @@ presented as evidence of edge.
 - Dashboard shadow page and `report.py` show the latest stored
   backtest run read-only.
 
+## Continuous data: aggregation + tiered retention (S4.1)
+
+Raw 10s market data for ~845 symbols is ~7.3M rows/day — several
+hundred GB over 6 months if kept raw. S4.1 keeps the series
+**continuous without gaps** by tiering instead:
+
+- **Raw recv-stamped market/book rows**: kept `RETENTION_RAW_KEEP_DAYS`
+  (default **30 days**), except **protected event windows**
+  (`RETENTION_EVENT_PRE_MINUTES`=30 / `RETENTION_EVENT_POST_MINUTES`=60
+  around every shadow signal / pump-dump detector event), which stay
+  raw indefinitely so event microstructure is never lost.
+- **Aggregates, kept indefinitely**: `market_bars_1m` / `market_bars_5m`
+  (last+mark OHLC, volume/turnover deltas from the 24h fields with
+  rolling-window resets counted and contributing 0 — a conservative
+  lower bound — funding last/mean, sample/expected counts, gap flag,
+  first/last recv ts), `book_agg_1m` (spread/depth/imbalance
+  mean/min/max/last, stale fraction), and `ext_oi_agg_1m` (external
+  reference only, fresh/stale split). The builder is incremental and
+  idempotent; re-running a range never duplicates, and re-running
+  after pruning never shrinks a complete bar.
+- **Pruning is explicit and verified**: `retention.py retention` is
+  **dry-run by default** (read-only, deletes nothing). `--apply`
+  first builds aggregates, then deletes only raw buckets whose
+  aggregate sample counts match the raw source counts exactly
+  (`aggregation_coverage`). Unverified buckets, protected windows,
+  and legacy request-start rows are always kept. Bytes/rows
+  before/after are reported; **no automatic VACUUM** (freed pages are
+  reused; `--vacuum` is an explicit opt-in). The collector itself
+  never deletes data — the pre-S4.1 `ORDERBOOK_RETENTION_S` /
+  `RETENTION_FULL_DAYS` settings are deprecated and ignored.
+- **Storage estimate** (845 symbols, ~150–250 B/row incl. indexes):
+  30 days raw market ≈ 220M rows ≈ 35–55 GB; 1m bars ≈ 1.2M
+  rows/day ≈ 220M rows/6mo ≈ 35–55 GB; 5m bars ≈ 44M rows/6mo
+  ≈ 7–11 GB; book aggregates are small (only scheduled symbols).
+  Tiered total ≈ **80–120 GB for 6 months** at defaults, vs several
+  hundred GB raw-only. To shrink further, lower
+  `RETENTION_RAW_KEEP_DAYS` (14 days halves the raw layer) — the
+  aggregate layers keep continuity either way. Measure with
+  `retention.py coverage` (per-layer rows, per-day bucket coverage,
+  worst per-symbol missing bars, storage by table); dashboard
+  data-quality page and `report.py` show the same read-only.
+- **Backtest compatibility**: aggregates are analysis/ML features,
+  **not ticks**. The S4 backtest still replays raw recv-stamped rows
+  and warns when a requested range only has aggregates (raw pruned),
+  instead of silently treating bars as snapshots.
+
 ## Order-book resolution limit (read before using pump/dump signals)
 
 At the mandated 1 req/s sequential pacing, S2.2 defaults refresh hot
@@ -277,9 +331,9 @@ symbols roughly every **~6.7 seconds** and baseline symbols every
   commodity); measured rows/day and MiB/day per table (span >= 1h); disk
   estimate uses the measured latest-session rates and prints a monthly
   (30-day) projection per table plus a total.
-- Optional retention, both default OFF: `ORDERBOOK_RETENTION_S` raw-deletes
-  old book snapshots; `RETENTION_FULL_DAYS` downsamples market/orderbook/
-  funding older than N days to the last row per (symbol, minute).
+- Retention is S4.1 tiered aggregation (see above); the old
+  `ORDERBOOK_RETENTION_S` / `RETENTION_FULL_DAYS` collector settings are
+  deprecated and ignored — the collector never deletes data.
 
 See `docs/STAGE0_1_REPORT.md` for the Stage 0/1 verification report, measured
 facts, and known limitations. See `AGENTS.md` for hard safety rules.

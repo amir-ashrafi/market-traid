@@ -1,0 +1,1006 @@
+"""Continuous-data retention + aggregation (S4.1).
+
+Raw 10s market data for ~845 symbols is ~7.3M rows/day — too large to
+keep raw for 6 months. This module preserves CONTINUITY without gaps by
+tiering:
+
+- raw recv-stamped market/book rows: kept ``raw_keep_days`` (default 30),
+  except protected event windows (kept raw indefinitely);
+- 1-minute and 5-minute market bars, 1-minute order-book aggregates and
+  1-minute external-OI aggregates: kept indefinitely;
+- pruning is explicit and verified: a raw bucket is deleted only after
+  its aggregates exist AND their sample counts match the raw source
+  counts exactly. Dry-run is the default everywhere; nothing is ever
+  deleted silently.
+
+Aggregates are for analysis / ML features. They are NOT ticks: the S4
+backtest still replays raw recv-stamped rows and warns when a requested
+range only has aggregates (see strategy/backtest.py).
+
+All aggregation uses recv_ts only (ts_quality='recv'); legacy
+request-start rows are never aggregated and block pruning of their
+bucket (they stay raw until manually reviewed).
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable, Optional, Sequence
+
+MINUTE_MS = 60_000
+DAY_MS = 86_400_000
+
+MARKET_BAR_COLUMNS = (
+    "symbol, bar_start_ts, bar_end_ts, last_open, last_high, last_low, "
+    "last_close, mark_open, mark_high, mark_low, mark_close, "
+    "volume_delta, turnover_delta, volume_24h_last, turnover_24h_last, "
+    "funding_last, funding_mean, sample_count, expected_sample_count, "
+    "gap_flag, max_gap_ms, reset_count, first_recv_ts, last_recv_ts, "
+    "built_ts")
+
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS market_bars_1m (
+    symbol TEXT NOT NULL, bar_start_ts INTEGER NOT NULL,
+    bar_end_ts INTEGER NOT NULL,
+    last_open REAL, last_high REAL, last_low REAL, last_close REAL,
+    mark_open REAL, mark_high REAL, mark_low REAL, mark_close REAL,
+    volume_delta REAL, turnover_delta REAL,
+    volume_24h_last REAL, turnover_24h_last REAL,
+    funding_last REAL, funding_mean REAL,
+    sample_count INTEGER NOT NULL, expected_sample_count INTEGER,
+    gap_flag INTEGER NOT NULL DEFAULT 0, max_gap_ms INTEGER,
+    reset_count INTEGER NOT NULL DEFAULT 0,
+    first_recv_ts INTEGER, last_recv_ts INTEGER, built_ts INTEGER,
+    PRIMARY KEY (symbol, bar_start_ts)
+);
+CREATE TABLE IF NOT EXISTS market_bars_5m (
+    symbol TEXT NOT NULL, bar_start_ts INTEGER NOT NULL,
+    bar_end_ts INTEGER NOT NULL,
+    last_open REAL, last_high REAL, last_low REAL, last_close REAL,
+    mark_open REAL, mark_high REAL, mark_low REAL, mark_close REAL,
+    volume_delta REAL, turnover_delta REAL,
+    volume_24h_last REAL, turnover_24h_last REAL,
+    funding_last REAL, funding_mean REAL,
+    sample_count INTEGER NOT NULL, expected_sample_count INTEGER,
+    gap_flag INTEGER NOT NULL DEFAULT 0, max_gap_ms INTEGER,
+    reset_count INTEGER NOT NULL DEFAULT 0,
+    first_recv_ts INTEGER, last_recv_ts INTEGER, built_ts INTEGER,
+    PRIMARY KEY (symbol, bar_start_ts)
+);
+CREATE TABLE IF NOT EXISTS book_agg_1m (
+    symbol TEXT NOT NULL, bar_start_ts INTEGER NOT NULL,
+    bar_end_ts INTEGER NOT NULL,
+    spread_mean REAL, spread_min REAL, spread_max REAL, spread_last REAL,
+    spread_bps_mean REAL, spread_bps_last REAL,
+    bid_depth_mean REAL, bid_depth_last REAL,
+    ask_depth_mean REAL, ask_depth_last REAL,
+    total_depth_mean REAL, total_depth_last REAL,
+    imbalance_mean REAL, imbalance_min REAL, imbalance_max REAL,
+    imbalance_last REAL,
+    sample_count INTEGER NOT NULL, stale_count INTEGER NOT NULL DEFAULT 0,
+    stale_fraction REAL, gap_flag INTEGER NOT NULL DEFAULT 0,
+    max_gap_ms INTEGER, first_recv_ts INTEGER, last_recv_ts INTEGER,
+    built_ts INTEGER,
+    PRIMARY KEY (symbol, bar_start_ts)
+);
+CREATE TABLE IF NOT EXISTS ext_oi_agg_1m (
+    exchange TEXT NOT NULL, symbol_ext TEXT NOT NULL, symbol_lbank TEXT,
+    bar_start_ts INTEGER NOT NULL, bar_end_ts INTEGER NOT NULL,
+    oi_mean REAL, oi_min REAL, oi_max REAL, oi_last REAL,
+    oi_value_mean REAL, oi_value_last REAL,
+    sample_count INTEGER NOT NULL,
+    fresh_count INTEGER NOT NULL DEFAULT 0,
+    stale_count INTEGER NOT NULL DEFAULT 0,
+    first_recv_ts INTEGER, last_recv_ts INTEGER,
+    label TEXT, built_ts INTEGER,
+    PRIMARY KEY (exchange, symbol_ext, bar_start_ts)
+);
+CREATE TABLE IF NOT EXISTS protected_event_windows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL, event_ts INTEGER NOT NULL,
+    start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL,
+    source TEXT NOT NULL, source_id TEXT NOT NULL, reason TEXT,
+    created_ts INTEGER NOT NULL,
+    UNIQUE (source, source_id, symbol, start_ts, end_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_protected_symbol_range
+    ON protected_event_windows(symbol, start_ts, end_ts);
+CREATE TABLE IF NOT EXISTS aggregation_coverage (
+    layer TEXT NOT NULL, bucket_start_ts INTEGER NOT NULL,
+    bucket_end_ts INTEGER NOT NULL,
+    source_rows INTEGER NOT NULL, aggregate_rows INTEGER NOT NULL,
+    aggregate_samples INTEGER NOT NULL, ineligible_rows INTEGER NOT NULL,
+    symbols INTEGER NOT NULL, verified INTEGER NOT NULL,
+    built_ts INTEGER NOT NULL, detail TEXT,
+    PRIMARY KEY (layer, bucket_start_ts)
+);
+CREATE TABLE IF NOT EXISTS retention_runs (
+    run_id TEXT PRIMARY KEY, created_ts INTEGER NOT NULL, mode TEXT NOT NULL,
+    cutoff_ts INTEGER, config_json TEXT, result_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_lbank_market_recv_symbol
+    ON lbank_market(recv_ts, symbol);
+CREATE INDEX IF NOT EXISTS idx_lbank_orderbook_recv_symbol
+    ON lbank_orderbook(recv_ts, symbol);
+CREATE INDEX IF NOT EXISTS idx_ext_oi_recv_symbol
+    ON ext_oi(recv_ts, exchange, symbol_ext);
+"""
+
+AGGREGATE_TABLES = ("market_bars_1m", "market_bars_5m", "book_agg_1m",
+                    "ext_oi_agg_1m")
+
+
+@dataclass(frozen=True)
+class RetentionPolicy:
+    """Explicit, configurable retention. Defaults keep 30 days raw and
+    protect 30 min before / 60 min after each shadow-signal event."""
+    raw_keep_days: float = 30.0
+    event_pre_minutes: float = 30.0
+    event_post_minutes: float = 60.0
+    market_interval_s: float = 10.0
+    gap_threshold_s: float = 30.0
+    book_stale_after_s: float = 90.0
+
+    def __post_init__(self) -> None:
+        if self.raw_keep_days <= 0:
+            raise ValueError("raw_keep_days must be > 0")
+        if self.event_pre_minutes < 0 or self.event_post_minutes < 0:
+            raise ValueError("event window minutes must be >= 0")
+        if self.market_interval_s <= 0 or self.gap_threshold_s <= 0:
+            raise ValueError("interval/gap threshold must be > 0")
+        if self.book_stale_after_s <= 0:
+            raise ValueError("book_stale_after_s must be > 0")
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,)).fetchone() is not None
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    if not _table_exists(conn, table):
+        return set()
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    """Create S4.1 tables/indexes if missing. Never call on a read-only
+    connection (report/dashboard paths must not migrate)."""
+    conn.executescript(SCHEMA)
+
+
+def _floor(ts: int, width: int) -> int:
+    return (int(ts) // width) * width
+
+
+# ------------------------------------------------------------ aggregation --
+
+@dataclass
+class _MarketBar:
+    symbol: str
+    start: int
+    width: int
+    last_open: Optional[float] = None
+    last_high: Optional[float] = None
+    last_low: Optional[float] = None
+    last_close: Optional[float] = None
+    mark_open: Optional[float] = None
+    mark_high: Optional[float] = None
+    mark_low: Optional[float] = None
+    mark_close: Optional[float] = None
+    volume_delta: float = 0.0
+    turnover_delta: float = 0.0
+    volume_24h_last: Optional[float] = None
+    turnover_24h_last: Optional[float] = None
+    funding_sum: float = 0.0
+    funding_n: int = 0
+    funding_last: Optional[float] = None
+    sample_count: int = 0
+    max_gap_ms: int = 0
+    reset_count: int = 0
+    first_recv_ts: Optional[int] = None
+    last_recv_ts: Optional[int] = None
+
+    def add(self, ts: int, last, mark, vol24, turn24, funding,
+            prev: Optional[tuple]) -> None:
+        if self.first_recv_ts is None:
+            self.first_recv_ts = ts
+            self.last_open = last
+            self.mark_open = mark
+        elif self.last_recv_ts is not None:
+            self.max_gap_ms = max(self.max_gap_ms, ts - self.last_recv_ts)
+        self.last_recv_ts = ts
+        self.sample_count += 1
+        if last is not None:
+            self.last_close = last
+            self.last_high = last if self.last_high is None else max(
+                self.last_high, last)
+            self.last_low = last if self.last_low is None else min(
+                self.last_low, last)
+            if self.last_open is None:
+                self.last_open = last
+        if mark is not None:
+            self.mark_close = mark
+            self.mark_high = mark if self.mark_high is None else max(
+                self.mark_high, mark)
+            self.mark_low = mark if self.mark_low is None else min(
+                self.mark_low, mark)
+            if self.mark_open is None:
+                self.mark_open = mark
+        # 24h-window deltas: sum positive increments only. A decrease is
+        # old trades leaving the rolling window (or a reset) — the true
+        # traded amount in that interval is unknowable from 24h fields,
+        # so it contributes 0 (conservative lower bound) and is counted.
+        if prev is not None:
+            _pts, pvol, pturn = prev
+            if vol24 is not None and pvol is not None:
+                if vol24 >= pvol:
+                    self.volume_delta += vol24 - pvol
+                else:
+                    self.reset_count += 1
+            if turn24 is not None and pturn is not None:
+                if turn24 >= pturn:
+                    self.turnover_delta += turn24 - pturn
+        self.volume_24h_last = vol24
+        self.turnover_24h_last = turn24
+        if funding is not None:
+            self.funding_sum += funding
+            self.funding_n += 1
+            self.funding_last = funding
+
+    def row(self, policy: RetentionPolicy, built_ts: int) -> tuple:
+        expected = max(1, round(self.width / 1000 / policy.market_interval_s))
+        gap = int(
+            self.max_gap_ms > policy.gap_threshold_s * 1000
+            or self.sample_count < expected * 0.5
+            or (self.first_recv_ts is not None
+                and self.first_recv_ts - self.start
+                > policy.gap_threshold_s * 1000)
+            or (self.last_recv_ts is not None
+                and self.start + self.width - self.last_recv_ts
+                > policy.gap_threshold_s * 1000 + policy.market_interval_s * 1000))
+        return (
+            self.symbol, self.start, self.start + self.width,
+            self.last_open, self.last_high, self.last_low, self.last_close,
+            self.mark_open, self.mark_high, self.mark_low, self.mark_close,
+            self.volume_delta, self.turnover_delta,
+            self.volume_24h_last, self.turnover_24h_last,
+            self.funding_last,
+            (self.funding_sum / self.funding_n) if self.funding_n else None,
+            self.sample_count, expected, gap, self.max_gap_ms,
+            self.reset_count, self.first_recv_ts, self.last_recv_ts,
+            built_ts)
+
+
+def _prev_market_rows(conn: sqlite3.Connection, start_ms: int) -> dict:
+    """Last recv row per symbol before start_ms (for volume deltas)."""
+    out: dict[str, tuple] = {}
+    if not _table_exists(conn, "lbank_market"):
+        return out
+    for symbol, ts, vol, turn in conn.execute(
+            "SELECT symbol, recv_ts, volume_24h, turnover_24h "
+            "FROM lbank_market m WHERE ts_quality='recv' "
+            "AND recv_ts IS NOT NULL AND recv_ts<? AND m.rowid = ("
+            "  SELECT rowid FROM lbank_market WHERE symbol=m.symbol "
+            "  AND ts_quality='recv' AND recv_ts IS NOT NULL AND recv_ts<? "
+            "  ORDER BY recv_ts DESC, rowid DESC LIMIT 1)",
+            (start_ms, start_ms)):
+        out[symbol] = (int(ts), vol, turn)
+    return out
+
+
+def _build_market_bars(conn: sqlite3.Connection, width: int, table: str,
+                       start_ms: int, end_ms: int,
+                       policy: RetentionPolicy, built_ts: int) -> dict:
+    """Stream recv rows ordered by (symbol, recv_ts); O(symbols) memory
+    for open bars when rows are symbol-major... in practice one open bar
+    per symbol because buckets advance monotonically per symbol."""
+    if not _table_exists(conn, "lbank_market") or \
+            "recv_ts" not in _columns(conn, "lbank_market"):
+        return {"bars": 0, "source_rows": 0}
+    prev = _prev_market_rows(conn, start_ms)
+    open_bars: dict[str, _MarketBar] = {}
+    pending: list[tuple] = []
+    bars = source = 0
+
+    def flush(bar: _MarketBar) -> None:
+        nonlocal bars
+        pending.append(bar.row(policy, built_ts))
+        bars += 1
+        if len(pending) >= 5000:
+            _upsert_market_bars(conn, table, pending)
+            pending.clear()
+
+    cur = conn.execute(
+        "SELECT symbol, recv_ts, last_price, marked_price, volume_24h, "
+        "turnover_24h, funding_rate FROM lbank_market "
+        "WHERE ts_quality='recv' AND recv_ts IS NOT NULL "
+        "AND recv_ts>=? AND recv_ts<? ORDER BY symbol, recv_ts, rowid",
+        (start_ms, end_ms))
+    for symbol, ts, last, mark, vol, turn, funding in cur:
+        ts = int(ts)
+        source += 1
+        bucket = _floor(ts, width)
+        bar = open_bars.get(symbol)
+        if bar is None or bar.start != bucket:
+            if bar is not None:
+                flush(bar)
+            bar = _MarketBar(symbol=symbol, start=bucket, width=width)
+            open_bars[symbol] = bar
+        bar.add(ts, last, mark, vol, turn, funding, prev.get(symbol))
+        prev[symbol] = (ts, vol, turn)
+    for bar in open_bars.values():
+        flush(bar)
+    if pending:
+        _upsert_market_bars(conn, table, pending)
+    return {"bars": bars, "source_rows": source}
+
+
+def _preserve_complete(conn: sqlite3.Connection, table: str,
+                       rows: Sequence[tuple], key_idx: Sequence[int],
+                       sample_idx: int) -> list[tuple]:
+    """Drop rebuild rows that would shrink an existing bar.
+
+    After pruning, re-running aggregation over the range sees only
+    protected raw rows; replacing the complete bar with that partial
+    subset would destroy continuity. Existing bars with more samples
+    always win."""
+    if not rows or not _table_exists(conn, table):
+        return list(rows)
+    key_cols = {0: "symbol", 1: "bar_start_ts"}
+    if table == "ext_oi_agg_1m":
+        key_cols = {0: "exchange", 1: "symbol_ext", 3: "bar_start_ts"}
+    cols = ", ".join(key_cols[i] for i in key_idx)
+    existing = {}
+    starts = [r[key_idx[-1]] for r in rows]
+    for row in conn.execute(
+            f"SELECT {cols}, sample_count FROM {table} "
+            "WHERE bar_start_ts>=? AND bar_start_ts<=?",
+            (min(starts), max(starts))):
+        existing[tuple(row[:-1])] = int(row[-1])
+    return [r for r in rows
+            if existing.get(tuple(r[i] for i in key_idx), 0)
+            <= int(r[sample_idx])]
+
+
+def _upsert_market_bars(conn: sqlite3.Connection, table: str,
+                        rows: Sequence[tuple]) -> None:
+    rows = _preserve_complete(conn, table, rows, (0, 1), 17)
+    if not rows:
+        return
+    placeholders = ",".join("?" * len(MARKET_BAR_COLUMNS.split(",")))
+    conn.executemany(
+        f"INSERT OR REPLACE INTO {table} ({MARKET_BAR_COLUMNS}) "
+        f"VALUES ({placeholders})", rows)
+
+
+@dataclass
+class _BookAgg:
+    symbol: str
+    start: int
+    spreads: list = field(default_factory=list)
+    spread_bps: list = field(default_factory=list)
+    bid_depths: list = field(default_factory=list)
+    ask_depths: list = field(default_factory=list)
+    imbalances: list = field(default_factory=list)
+    sample_count: int = 0
+    stale_count: int = 0
+    max_gap_ms: int = 0
+    first_recv_ts: Optional[int] = None
+    last_recv_ts: Optional[int] = None
+    last: dict = field(default_factory=dict)
+
+
+def _book_depths(payload: Optional[str]) -> tuple[float, float]:
+    try:
+        data = json.loads(payload or "{}")
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+
+    def total(side: object) -> float:
+        out = 0.0
+        for lv in side if isinstance(side, list) else []:
+            if isinstance(lv, (list, tuple)) and len(lv) >= 2:
+                try:
+                    vol = float(lv[1])
+                except (TypeError, ValueError):
+                    continue
+                if vol > 0:
+                    out += vol
+        return out
+
+    return total(data.get("bids")), total(data.get("asks"))
+
+
+def _build_book_agg(conn: sqlite3.Connection, start_ms: int, end_ms: int,
+                    policy: RetentionPolicy, built_ts: int) -> dict:
+    if not _table_exists(conn, "lbank_orderbook") or \
+            "recv_ts" not in _columns(conn, "lbank_orderbook"):
+        return {"bars": 0, "source_rows": 0}
+    prev_ts: dict[str, int] = {}
+    for symbol, ts in conn.execute(
+            "SELECT symbol, MAX(recv_ts) FROM lbank_orderbook "
+            "WHERE is_valid=1 AND ts_quality='recv' AND recv_ts IS NOT NULL "
+            "AND recv_ts<? GROUP BY symbol", (start_ms,)):
+        if ts is not None:
+            prev_ts[symbol] = int(ts)
+    open_aggs: dict[str, _BookAgg] = {}
+    pending: list[tuple] = []
+    bars = source = 0
+
+    def flush(agg: _BookAgg) -> None:
+        nonlocal bars
+        def mean(xs):
+            return sum(xs) / len(xs) if xs else None
+        gap = int(agg.max_gap_ms > policy.book_stale_after_s * 1000)
+        pending.append((
+            agg.symbol, agg.start, agg.start + MINUTE_MS,
+            mean(agg.spreads),
+            min(agg.spreads) if agg.spreads else None,
+            max(agg.spreads) if agg.spreads else None,
+            agg.last.get("spread"), mean(agg.spread_bps),
+            agg.last.get("spread_bps"),
+            mean(agg.bid_depths), agg.last.get("bid_depth"),
+            mean(agg.ask_depths), agg.last.get("ask_depth"),
+            mean([b + a for b, a in zip(agg.bid_depths, agg.ask_depths)]),
+            agg.last.get("total_depth"),
+            mean(agg.imbalances),
+            min(agg.imbalances) if agg.imbalances else None,
+            max(agg.imbalances) if agg.imbalances else None,
+            agg.last.get("imbalance"),
+            agg.sample_count, agg.stale_count,
+            (agg.stale_count / agg.sample_count) if agg.sample_count else None,
+            gap, agg.max_gap_ms, agg.first_recv_ts, agg.last_recv_ts,
+            built_ts))
+        bars += 1
+        if len(pending) >= 5000:
+            _upsert_book_agg(conn, pending)
+            pending.clear()
+
+    cur = conn.execute(
+        "SELECT symbol, recv_ts, best_bid, best_ask, mid, imbalance, "
+        "payload FROM lbank_orderbook WHERE is_valid=1 "
+        "AND ts_quality='recv' AND recv_ts IS NOT NULL "
+        "AND recv_ts>=? AND recv_ts<? ORDER BY symbol, recv_ts, rowid",
+        (start_ms, end_ms))
+    for symbol, ts, bid, ask, mid, imbalance, payload in cur:
+        ts = int(ts)
+        source += 1
+        bucket = _floor(ts, MINUTE_MS)
+        agg = open_aggs.get(symbol)
+        if agg is None or agg.start != bucket:
+            if agg is not None:
+                flush(agg)
+            agg = _BookAgg(symbol=symbol, start=bucket)
+            open_aggs[symbol] = agg
+        if agg.first_recv_ts is None:
+            agg.first_recv_ts = ts
+        agg.last_recv_ts = ts
+        agg.sample_count += 1
+        prev = prev_ts.get(symbol)
+        if prev is None or ts - prev > policy.book_stale_after_s * 1000:
+            agg.stale_count += 1
+        if prev is not None:
+            agg.max_gap_ms = max(agg.max_gap_ms, ts - prev)
+        prev_ts[symbol] = ts
+        spread = (ask - bid) if (bid is not None and ask is not None) else None
+        spread_bps = (spread / mid * 10_000.0
+                      if spread is not None and mid else None)
+        bid_depth, ask_depth = _book_depths(payload)
+        if spread is not None:
+            agg.spreads.append(spread)
+        if spread_bps is not None:
+            agg.spread_bps.append(spread_bps)
+        agg.bid_depths.append(bid_depth)
+        agg.ask_depths.append(ask_depth)
+        if imbalance is not None:
+            agg.imbalances.append(imbalance)
+        agg.last = {"spread": spread, "spread_bps": spread_bps,
+                    "bid_depth": bid_depth, "ask_depth": ask_depth,
+                    "total_depth": bid_depth + ask_depth,
+                    "imbalance": imbalance}
+    for agg in open_aggs.values():
+        flush(agg)
+    if pending:
+        _upsert_book_agg(conn, pending)
+    return {"bars": bars, "source_rows": source}
+
+
+def _upsert_book_agg(conn: sqlite3.Connection,
+                     rows: Sequence[tuple]) -> None:
+    rows = _preserve_complete(conn, "book_agg_1m", rows, (0, 1), 19)
+    if not rows:
+        return
+    conn.executemany(
+        "INSERT OR REPLACE INTO book_agg_1m VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+
+
+def _build_ext_oi_agg(conn: sqlite3.Connection, start_ms: int, end_ms: int,
+                      built_ts: int) -> dict:
+    if not _table_exists(conn, "ext_oi") or \
+            "recv_ts" not in _columns(conn, "ext_oi"):
+        return {"bars": 0, "source_rows": 0}
+    rows = conn.execute(
+        "SELECT exchange, symbol_ext, MAX(symbol_lbank), "
+        "(recv_ts/60000)*60000 AS bucket, "
+        "AVG(CASE WHEN quality='fresh' THEN oi END), "
+        "MIN(CASE WHEN quality='fresh' THEN oi END), "
+        "MAX(CASE WHEN quality='fresh' THEN oi END), "
+        "AVG(CASE WHEN quality='fresh' THEN oi_value END), "
+        "COUNT(*), SUM(quality='fresh'), SUM(quality!='fresh'), "
+        "MIN(recv_ts), MAX(recv_ts), MAX(label) "
+        "FROM ext_oi WHERE recv_ts IS NOT NULL AND recv_ts>=? AND recv_ts<? "
+        "GROUP BY exchange, symbol_ext, bucket", (start_ms, end_ms)).fetchall()
+    # oi_last / oi_value_last from the last fresh row in each bucket.
+    lasts: dict[tuple, tuple] = {}
+    for exchange, symbol_ext, bucket, oi, oi_value in conn.execute(
+            "SELECT exchange, symbol_ext, (recv_ts/60000)*60000, oi, "
+            "oi_value FROM ext_oi WHERE quality='fresh' "
+            "AND recv_ts IS NOT NULL AND recv_ts>=? AND recv_ts<? "
+            "ORDER BY exchange, symbol_ext, recv_ts, rowid",
+            (start_ms, end_ms)):
+        lasts[(exchange, symbol_ext, int(bucket))] = (oi, oi_value)
+    out = []
+    source = 0
+    for (exchange, symbol_ext, symbol_lbank, bucket, oi_mean, oi_min,
+         oi_max, oi_value_mean, n, fresh, stale, first_ts, last_ts,
+         label) in rows:
+        source += int(n)
+        oi_last, oi_value_last = lasts.get(
+            (exchange, symbol_ext, int(bucket)), (None, None))
+        out.append((exchange, symbol_ext, symbol_lbank, int(bucket),
+                    int(bucket) + MINUTE_MS, oi_mean, oi_min, oi_max,
+                    oi_last, oi_value_mean, oi_value_last, int(n),
+                    int(fresh or 0), int(stale or 0), first_ts, last_ts,
+                    label, built_ts))
+    out = _preserve_complete(conn, "ext_oi_agg_1m", out, (0, 1, 3), 11)
+    conn.executemany(
+        "INSERT OR REPLACE INTO ext_oi_agg_1m VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", out)
+    return {"bars": len(out), "source_rows": source}
+
+
+def _record_coverage(conn: sqlite3.Connection, layer: str, width: int,
+                     start_ms: int, end_ms: int, built_ts: int) -> dict:
+    """Verify per-bucket aggregate sample counts against raw sources.
+
+    A bucket is verified only when aggregate samples == eligible raw
+    rows AND there are no ineligible (legacy/invalid) raw rows in it.
+    Only verified buckets may be pruned."""
+    specs = {
+        "market_1m": ("lbank_market", "market_bars_1m",
+                      "ts_quality='recv' AND recv_ts IS NOT NULL"),
+        "market_5m": ("lbank_market", "market_bars_5m",
+                      "ts_quality='recv' AND recv_ts IS NOT NULL"),
+        "book_1m": ("lbank_orderbook", "book_agg_1m",
+                    "is_valid=1 AND ts_quality='recv' "
+                    "AND recv_ts IS NOT NULL"),
+        "ext_oi_1m": ("ext_oi", "ext_oi_agg_1m", "recv_ts IS NOT NULL"),
+    }
+    raw_table, agg_table, eligible = specs[layer]
+    if not _table_exists(conn, raw_table):
+        return {"buckets": 0, "verified_buckets": 0}
+    ts_col = "recv_ts" if "recv_ts" in _columns(conn, raw_table) else "ts"
+    raw: dict[int, list[int]] = {}
+    for bucket, n, ineligible, symbols in conn.execute(
+            f"SELECT (COALESCE({ts_col}, ts)/{width})*{width} AS bucket, "
+            f"SUM(CASE WHEN {eligible} THEN 1 ELSE 0 END), "
+            f"SUM(CASE WHEN {eligible} THEN 0 ELSE 1 END), "
+            f"COUNT(DISTINCT symbol) FROM {raw_table} "
+            f"WHERE COALESCE({ts_col}, ts)>=? "
+            f"AND COALESCE({ts_col}, ts)<? GROUP BY bucket",
+            (start_ms, end_ms)) if raw_table != "ext_oi" else conn.execute(
+            f"SELECT (recv_ts/{width})*{width} AS bucket, COUNT(*), 0, "
+            f"COUNT(DISTINCT symbol_ext) FROM ext_oi "
+            "WHERE recv_ts>=? AND recv_ts<? GROUP BY bucket",
+            (start_ms, end_ms)):
+        raw[int(bucket)] = [int(n or 0), int(ineligible or 0),
+                            int(symbols or 0)]
+    agg: dict[int, tuple[int, int]] = {}
+    if _table_exists(conn, agg_table):
+        for bucket, rows_n, samples in conn.execute(
+                f"SELECT bar_start_ts, COUNT(*), "
+                f"COALESCE(SUM(sample_count),0) FROM {agg_table} "
+                "WHERE bar_start_ts>=? AND bar_start_ts<? "
+                "GROUP BY bar_start_ts", (start_ms, end_ms)):
+            agg[int(bucket)] = (int(rows_n), int(samples))
+    verified = 0
+    records = []
+    for bucket in sorted(set(raw) | set(agg)):
+        source_rows, ineligible, symbols = raw.get(bucket, [0, 0, 0])
+        agg_rows, agg_samples = agg.get(bucket, (0, 0))
+        # market_5m may verify with legacy rows present in the 5m span:
+        # the bar covers every eligible recv row, legacy rows are kept
+        # raw, and their own 1m bucket stays unverified/unprunable.
+        ok = int(source_rows == agg_samples and source_rows > 0
+                 and (ineligible == 0 or layer == "market_5m"))
+        verified += ok
+        records.append((
+            layer, bucket, bucket + width, source_rows, agg_rows,
+            agg_samples, ineligible, symbols, ok, built_ts,
+            "" if ok else
+            f"source={source_rows} agg_samples={agg_samples} "
+            f"ineligible={ineligible}"))
+    conn.executemany(
+        "INSERT OR REPLACE INTO aggregation_coverage VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?)", records)
+    return {"buckets": len(records), "verified_buckets": verified}
+
+
+def build_aggregates(conn: sqlite3.Connection,
+                     start_ms: Optional[int] = None,
+                     end_ms: Optional[int] = None,
+                     policy: Optional[RetentionPolicy] = None) -> dict:
+    """Build/refresh all aggregate layers for complete buckets in
+    [start_ms, end_ms). Idempotent: re-running the same range replaces
+    bars with identical values (built_ts aside) and never duplicates.
+    Defaults: from the earliest raw recv row to the last complete
+    minute. Returns per-layer bars/source/coverage counts."""
+    policy = policy or RetentionPolicy()
+    ensure_schema(conn)
+    now_ms = int(time.time() * 1000)
+    if end_ms is None:
+        end_ms = _floor(now_ms, MINUTE_MS)
+    if start_ms is None:
+        starts = []
+        for table in ("lbank_market", "lbank_orderbook", "ext_oi"):
+            if _table_exists(conn, table) and \
+                    "recv_ts" in _columns(conn, table):
+                row = conn.execute(
+                    f"SELECT MIN(recv_ts) FROM {table} "
+                    "WHERE recv_ts IS NOT NULL").fetchone()
+                if row and row[0] is not None:
+                    starts.append(int(row[0]))
+        start_ms = _floor(min(starts), 5 * MINUTE_MS) if starts else end_ms
+    start_ms = _floor(int(start_ms), MINUTE_MS)
+    end_ms = _floor(int(end_ms), MINUTE_MS)
+    if end_ms <= start_ms:
+        return {"start_ms": start_ms, "end_ms": end_ms, "layers": {}}
+    built_ts = now_ms
+    layers: dict[str, dict] = {}
+    with conn:
+        layers["market_1m"] = _build_market_bars(
+            conn, MINUTE_MS, "market_bars_1m", start_ms, end_ms,
+            policy, built_ts)
+        layers["market_5m"] = _build_market_bars(
+            conn, 5 * MINUTE_MS, "market_bars_5m",
+            _floor(start_ms, 5 * MINUTE_MS), end_ms, policy, built_ts)
+        layers["book_1m"] = _build_book_agg(
+            conn, start_ms, end_ms, policy, built_ts)
+        layers["ext_oi_1m"] = _build_ext_oi_agg(
+            conn, start_ms, end_ms, built_ts)
+        for layer, width in (("market_1m", MINUTE_MS),
+                             ("market_5m", 5 * MINUTE_MS),
+                             ("book_1m", MINUTE_MS),
+                             ("ext_oi_1m", MINUTE_MS)):
+            cov_start = (_floor(start_ms, 5 * MINUTE_MS)
+                         if layer == "market_5m" else start_ms)
+            layers[layer].update(_record_coverage(
+                conn, layer, width, cov_start, end_ms, built_ts))
+    return {"start_ms": start_ms, "end_ms": end_ms, "layers": layers}
+
+
+# ------------------------------------------------------- event protection --
+
+def protect_event_window(conn: sqlite3.Connection, symbol: str,
+                         event_ts_ms: int, policy: RetentionPolicy,
+                         source: str, source_id: str,
+                         reason: str = "") -> bool:
+    """Mark raw rows around one event as protected from pruning.
+    Returns True when a new window was inserted."""
+    ensure_schema(conn)
+    start = int(event_ts_ms - policy.event_pre_minutes * MINUTE_MS)
+    end = int(event_ts_ms + policy.event_post_minutes * MINUTE_MS)
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO protected_event_windows "
+        "(symbol, event_ts, start_ts, end_ts, source, source_id, reason, "
+        " created_ts) VALUES (?,?,?,?,?,?,?,?)",
+        (symbol, int(event_ts_ms), start, end, source, str(source_id),
+         reason, int(time.time() * 1000)))
+    return cur.rowcount > 0
+
+
+def sync_signal_event_windows(conn: sqlite3.Connection,
+                              signals_db_path: Path | str,
+                              policy: Optional[RetentionPolicy] = None
+                              ) -> dict:
+    """Protect raw windows around every shadow signal (which includes
+    every pump/dump detector event, logged as momentum+fade pairs).
+    Missing signals DB is a no-op, never an error."""
+    policy = policy or RetentionPolicy()
+    ensure_schema(conn)
+    path = Path(signals_db_path)
+    if not path.exists():
+        return {"signals": 0, "windows_added": 0,
+                "note": "signals db not found; nothing protected"}
+    sig = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
+    try:
+        if not _table_exists(sig, "signals"):
+            return {"signals": 0, "windows_added": 0,
+                    "note": "no signals table"}
+        rows = sig.execute(
+            "SELECT signal_id, symbol, decision_ts, hypothesis, status "
+            "FROM signals WHERE decision_ts IS NOT NULL").fetchall()
+    finally:
+        sig.close()
+    added = 0
+    with conn:
+        for signal_id, symbol, decision_ts, hypothesis, status in rows:
+            if protect_event_window(
+                    conn, symbol, int(decision_ts), policy,
+                    source="shadow_signal", source_id=str(signal_id),
+                    reason=f"{hypothesis}/{status}"):
+                added += 1
+    return {"signals": len(rows), "windows_added": added}
+
+
+# --------------------------------------------------------------- retention --
+
+def _db_bytes(conn: sqlite3.Connection) -> dict:
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+    freelist = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    tables: dict[str, int] = {}
+    try:
+        for name, size in conn.execute(
+                "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name"):
+            tables[name] = tables.get(name, 0) + int(size)
+    except sqlite3.Error:
+        pass
+    return {"db_bytes": int(page_size) * int(page_count),
+            "freelist_bytes": int(page_size) * int(freelist),
+            "table_bytes": tables}
+
+
+def _verified_buckets(conn: sqlite3.Connection, layer: str,
+                      cutoff_ms: int) -> set[int]:
+    if not _table_exists(conn, "aggregation_coverage"):
+        return set()
+    return {int(r[0]) for r in conn.execute(
+        "SELECT bucket_start_ts FROM aggregation_coverage "
+        "WHERE layer=? AND verified=1 AND bucket_end_ts<=?",
+        (layer, cutoff_ms))}
+
+
+def _plan_table(conn: sqlite3.Connection, table: str, width: int,
+                required_layers: Sequence[str], cutoff_ms: int) -> dict:
+    """Candidate/protected/prunable/unverified counts for one raw table.
+    Read-only: safe on a mode=ro connection."""
+    out = {"table": table, "candidate_rows": 0, "protected_rows": 0,
+           "prunable_rows": 0, "unverified_rows": 0,
+           "unverified_buckets": 0, "legacy_rows_kept": 0}
+    if not _table_exists(conn, table) or \
+            "recv_ts" not in _columns(conn, table):
+        return out
+    verified: Optional[set[int]] = None
+    for layer in required_layers:
+        buckets = _verified_buckets(conn, layer, cutoff_ms)
+        # market raw needs its 1m bucket AND the containing 5m bucket.
+        if layer == "market_5m":
+            buckets = {b + off for b in buckets
+                       for off in range(0, 5 * MINUTE_MS, MINUTE_MS)}
+        verified = buckets if verified is None else verified & buckets
+    verified = verified or set()
+    has_protection = _table_exists(conn, "protected_event_windows")
+    protection = (
+        "EXISTS (SELECT 1 FROM protected_event_windows w "
+        f"WHERE w.symbol={table}.symbol AND {table}.recv_ts>=w.start_ts "
+        f"AND {table}.recv_ts<w.end_ts)" if has_protection else "0")
+    unverified_buckets: set[int] = set()
+    for bucket, n, protected in conn.execute(
+            f"SELECT (recv_ts/{width})*{width} AS bucket, COUNT(*), "
+            f"SUM(CASE WHEN {protection} THEN 1 ELSE 0 END) "
+            f"FROM {table} WHERE ts_quality='recv' AND recv_ts IS NOT NULL "
+            "AND recv_ts<? GROUP BY bucket", (cutoff_ms,)):
+        bucket, n, protected = int(bucket), int(n), int(protected or 0)
+        out["candidate_rows"] += n
+        out["protected_rows"] += protected
+        if bucket in verified:
+            out["prunable_rows"] += n - protected
+        else:
+            out["unverified_rows"] += n - protected
+            if n - protected:
+                unverified_buckets.add(bucket)
+    out["unverified_buckets"] = len(unverified_buckets)
+    out["legacy_rows_kept"] = int(conn.execute(
+        f"SELECT COUNT(*) FROM {table} WHERE "
+        "(ts_quality!='recv' OR recv_ts IS NULL) AND ts<?",
+        (cutoff_ms,)).fetchone()[0])
+    out["_verified_buckets"] = verified
+    return out
+
+
+def plan_retention(conn: sqlite3.Connection,
+                   policy: Optional[RetentionPolicy] = None,
+                   now_ms: Optional[int] = None) -> dict:
+    """Dry-run retention plan. Read-only; deletes nothing."""
+    policy = policy or RetentionPolicy()
+    now_ms = int(now_ms or int(time.time() * 1000))
+    cutoff = _floor(now_ms - int(policy.raw_keep_days * DAY_MS), MINUTE_MS)
+    market = _plan_table(conn, "lbank_market", MINUTE_MS,
+                         ("market_1m", "market_5m"), cutoff)
+    book = _plan_table(conn, "lbank_orderbook", MINUTE_MS,
+                       ("book_1m",), cutoff)
+    for plan in (market, book):
+        plan.pop("_verified_buckets", None)
+    return {
+        "mode": "dry-run", "now_ms": now_ms, "cutoff_ts": cutoff,
+        "raw_keep_days": policy.raw_keep_days,
+        "market": market, "orderbook": book,
+        "bytes": _db_bytes(conn),
+        "note": ("dry-run: nothing deleted. Prunable rows are only in "
+                 "buckets with verified complete aggregates; protected "
+                 "event windows and legacy rows are always kept."),
+    }
+
+
+def apply_retention(conn: sqlite3.Connection,
+                    policy: Optional[RetentionPolicy] = None,
+                    now_ms: Optional[int] = None,
+                    vacuum: bool = False) -> dict:
+    """Aggregate-then-prune. Builds aggregates for the candidate range,
+    then deletes ONLY verified, unprotected raw rows older than the
+    cutoff, in batches. Refuses (deletes nothing for a bucket) whenever
+    aggregate coverage is missing/incomplete. No VACUUM unless
+    explicitly requested."""
+    policy = policy or RetentionPolicy()
+    now_ms = int(now_ms or int(time.time() * 1000))
+    ensure_schema(conn)
+    cutoff = _floor(now_ms - int(policy.raw_keep_days * DAY_MS), MINUTE_MS)
+    bytes_before = _db_bytes(conn)
+    # Aggregate everything up to the cutoff first (idempotent).
+    starts = []
+    for table in ("lbank_market", "lbank_orderbook", "ext_oi"):
+        if _table_exists(conn, table) and \
+                "recv_ts" in _columns(conn, table):
+            row = conn.execute(
+                f"SELECT MIN(recv_ts) FROM {table} "
+                "WHERE recv_ts IS NOT NULL").fetchone()
+            if row and row[0] is not None:
+                starts.append(int(row[0]))
+    aggregate = (build_aggregates(
+        conn, _floor(min(starts), 5 * MINUTE_MS), cutoff, policy)
+        if starts and min(starts) < cutoff else
+        {"start_ms": cutoff, "end_ms": cutoff, "layers": {}})
+    deleted: dict[str, int] = {}
+    plans: dict[str, dict] = {}
+    for table, layers in (("lbank_market", ("market_1m", "market_5m")),
+                          ("lbank_orderbook", ("book_1m",))):
+        plan = _plan_table(conn, table, MINUTE_MS, layers, cutoff)
+        verified = plan.pop("_verified_buckets")
+        plans[table] = plan
+        total = 0
+        if verified:
+            # Batch by bucket to keep transactions bounded.
+            for bucket in sorted(verified):
+                with conn:
+                    cur = conn.execute(
+                        f"DELETE FROM {table} WHERE ts_quality='recv' "
+                        "AND recv_ts>=? AND recv_ts<? AND NOT EXISTS ("
+                        "  SELECT 1 FROM protected_event_windows w "
+                        f"  WHERE w.symbol={table}.symbol "
+                        f"  AND {table}.recv_ts>=w.start_ts "
+                        f"  AND {table}.recv_ts<w.end_ts)",
+                        (bucket, bucket + MINUTE_MS))
+                    total += cur.rowcount
+        deleted[table] = total
+    if vacuum:
+        conn.execute("VACUUM")
+    result = {
+        "mode": "apply", "now_ms": now_ms, "cutoff_ts": cutoff,
+        "raw_keep_days": policy.raw_keep_days,
+        "aggregate": aggregate, "plans": plans, "deleted": deleted,
+        "bytes_before": bytes_before, "bytes_after": _db_bytes(conn),
+        "vacuum": vacuum,
+        "note": ("deleted only verified, unprotected raw rows; "
+                 "unverified buckets, protected event windows and "
+                 "legacy rows kept. "
+                 + ("VACUUM ran." if vacuum else
+                    "No VACUUM: freed pages stay in the file for reuse; "
+                    "run VACUUM manually during downtime to shrink.")),
+    }
+    run_id = uuid.uuid4().hex
+    with conn:
+        conn.execute(
+            "INSERT INTO retention_runs VALUES (?,?,?,?,?,?)",
+            (run_id, now_ms, "apply", cutoff,
+             json.dumps({"raw_keep_days": policy.raw_keep_days,
+                         "event_pre_minutes": policy.event_pre_minutes,
+                         "event_post_minutes": policy.event_post_minutes,
+                         "vacuum": vacuum}, sort_keys=True),
+             json.dumps({"deleted": deleted,
+                         "plans": plans}, sort_keys=True, default=str)))
+    result["run_id"] = run_id
+    return result
+
+
+# -------------------------------------------------------------- continuity --
+
+_LAYER_SPECS = (
+    # layer, table, ts column, bucket width ms, extra where
+    ("raw_market", "lbank_market", "recv_ts", MINUTE_MS,
+     "ts_quality='recv' AND recv_ts IS NOT NULL"),
+    ("market_1m", "market_bars_1m", "bar_start_ts", MINUTE_MS, "1=1"),
+    ("market_5m", "market_bars_5m", "bar_start_ts", 5 * MINUTE_MS, "1=1"),
+    ("raw_book", "lbank_orderbook", "recv_ts", MINUTE_MS,
+     "is_valid=1 AND ts_quality='recv' AND recv_ts IS NOT NULL"),
+    ("book_1m", "book_agg_1m", "bar_start_ts", MINUTE_MS, "1=1"),
+    ("ext_oi_1m", "ext_oi_agg_1m", "bar_start_ts", MINUTE_MS, "1=1"),
+)
+
+
+def continuity_report(conn: sqlite3.Connection, days: int = 7,
+                      now_ms: Optional[int] = None,
+                      worst_symbols: int = 20) -> dict:
+    """Per-layer/per-day coverage + per-symbol missing-bar summary.
+    Read-only and missing-table tolerant (legacy DBs report zeros)."""
+    now_ms = int(now_ms or int(time.time() * 1000))
+    since = _floor(now_ms - days * DAY_MS, DAY_MS)
+    layers: dict[str, dict] = {}
+    for layer, table, ts_col, width, where in _LAYER_SPECS:
+        info: dict = {"rows": 0, "symbols": 0, "first_ts": None,
+                      "last_ts": None, "gap_bars": 0, "per_day": []}
+        if _table_exists(conn, table) and ts_col in _columns(conn, table):
+            sym_col = "symbol_ext" if table == "ext_oi_agg_1m" else "symbol"
+            row = conn.execute(
+                f"SELECT COUNT(*), COUNT(DISTINCT {sym_col}), "
+                f"MIN({ts_col}), MAX({ts_col}) FROM {table} "
+                f"WHERE {where}").fetchone()
+            info.update(rows=int(row[0] or 0), symbols=int(row[1] or 0),
+                        first_ts=row[2], last_ts=row[3])
+            if "gap_flag" in _columns(conn, table):
+                info["gap_bars"] = int(conn.execute(
+                    f"SELECT COALESCE(SUM(gap_flag),0) FROM {table}"
+                ).fetchone()[0])
+            for day, n, symbols, buckets in conn.execute(
+                    f"SELECT ({ts_col}/{DAY_MS})*{DAY_MS} AS day, "
+                    f"COUNT(*), COUNT(DISTINCT {sym_col}), "
+                    f"COUNT(DISTINCT ({ts_col}/{width})*{width}) "
+                    f"FROM {table} WHERE {where} AND {ts_col}>=? "
+                    "GROUP BY day ORDER BY day", (since,)):
+                expected_buckets = DAY_MS // width
+                info["per_day"].append({
+                    "day_start_ts": int(day), "rows": int(n),
+                    "symbols": int(symbols),
+                    "buckets_covered": int(buckets),
+                    "expected_buckets": expected_buckets,
+                    "bucket_coverage": int(buckets) / expected_buckets,
+                })
+        layers[layer] = info
+    # Per-symbol missing 1m bars between first/last bar (continuity).
+    symbol_gaps: list[dict] = []
+    if _table_exists(conn, "market_bars_1m"):
+        for symbol, first, last, bars, gap_bars in conn.execute(
+                "SELECT symbol, MIN(bar_start_ts), MAX(bar_start_ts), "
+                "COUNT(*), COALESCE(SUM(gap_flag),0) FROM market_bars_1m "
+                "GROUP BY symbol"):
+            expected = (int(last) - int(first)) // MINUTE_MS + 1
+            missing = expected - int(bars)
+            if missing > 0 or gap_bars:
+                symbol_gaps.append({
+                    "symbol": symbol, "first_ts": int(first),
+                    "last_ts": int(last), "bars": int(bars),
+                    "expected_bars": expected, "missing_bars": missing,
+                    "gap_flag_bars": int(gap_bars),
+                    "coverage": int(bars) / expected if expected else None,
+                })
+        symbol_gaps.sort(key=lambda d: -d["missing_bars"])
+    protected = 0
+    if _table_exists(conn, "protected_event_windows"):
+        protected = int(conn.execute(
+            "SELECT COUNT(*) FROM protected_event_windows").fetchone()[0])
+    return {
+        "generated_ts": now_ms, "days": days, "layers": layers,
+        "worst_symbol_gaps": symbol_gaps[:worst_symbols],
+        "protected_event_windows": protected,
+        "bytes": _db_bytes(conn),
+        "note": ("continuity = raw (recent) + 1m/5m aggregates "
+                 "(indefinite) + protected raw event windows; "
+                 "aggregates are analysis/ML features, not ticks"),
+    }

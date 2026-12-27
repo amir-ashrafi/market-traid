@@ -282,13 +282,33 @@ class Settings:
     gap_multiplier: int = field(default_factory=lambda: _env_int("GAP_MULTIPLIER", 3))
     # book loop pauses this long after 5 consecutive empty/invalid books
     book_pause_s: float = field(default_factory=lambda: _env_float("BOOK_PAUSE_S", 300.0))
+    # DEPRECATED (pre-S4.1): these used to raw-delete/downsample in the
+    # collector without verified aggregates. They are now ignored by the
+    # collector (a warning is logged if set); use retention.py instead.
     orderbook_retention_s: float = field(
         default_factory=lambda: _env_float("ORDERBOOK_RETENTION_S", 0.0)
-    )  # 0 = raw-delete retention OFF
+    )
     retention_full_days: float = field(
         default_factory=lambda: _env_float("RETENTION_FULL_DAYS", 0.0)
-    )  # 0 = downsample retention OFF; >0: tables older than N days are
-    # downsampled to the last row per (symbol, minute)
+    )
+
+    # --- S4.1 continuous-data retention + aggregation ---
+    # Raw recv rows kept this many days (protected event windows exempt,
+    # kept raw indefinitely); 1m/5m aggregates kept indefinitely.
+    # Pruning is explicit via retention.py (dry-run default) and only
+    # after verified aggregate coverage — never automatic/silent.
+    retention_raw_keep_days: float = field(
+        default_factory=lambda: _env_float("RETENTION_RAW_KEEP_DAYS", 30.0))
+    retention_event_pre_minutes: float = field(
+        default_factory=lambda: _env_float(
+            "RETENTION_EVENT_PRE_MINUTES", 30.0))
+    retention_event_post_minutes: float = field(
+        default_factory=lambda: _env_float(
+            "RETENTION_EVENT_POST_MINUTES", 60.0))
+    # Market sample gap above this flags an aggregate bar as gapped.
+    retention_gap_threshold_s: float = field(
+        default_factory=lambda: _env_float(
+            "RETENTION_GAP_THRESHOLD_S", 30.0))
 
     def __post_init__(self) -> None:
         def check(cond: bool, msg: str) -> None:
@@ -408,6 +428,14 @@ class Settings:
               "BACKTEST_CALIBRATION_BINS must be in [2, 50]")
         check(self.orderbook_retention_s >= 0, "ORDERBOOK_RETENTION_S must be >= 0")
         check(self.retention_full_days >= 0, "RETENTION_FULL_DAYS must be >= 0")
+        check(0 < self.retention_raw_keep_days <= 3650,
+              "RETENTION_RAW_KEEP_DAYS must be in (0, 3650]")
+        check(0 <= self.retention_event_pre_minutes <= 10080,
+              "RETENTION_EVENT_PRE_MINUTES must be in [0, 10080]")
+        check(0 <= self.retention_event_post_minutes <= 10080,
+              "RETENTION_EVENT_POST_MINUTES must be in [0, 10080]")
+        check(self.retention_gap_threshold_s > 0,
+              "RETENTION_GAP_THRESHOLD_S must be > 0")
 
     def assert_safe_mode(self) -> None:
         if self.trading_mode == "live" and not (self.live_trading and self.live_ack):

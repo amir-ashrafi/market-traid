@@ -243,6 +243,30 @@ def page_quality() -> None:
               f"{hist.get('present', 0)} / {hist.get('absent', 0)}")
     c4.metric("Latest version", _fmt_ts(hist.get("last_valid_from_ts")))
 
+    st.markdown("#### Continuity / retention layers (S4.1)")
+    cont = q.get("continuity") or {}
+    st.dataframe(pd.DataFrame([
+        {"layer": row["layer"], "rows": row["rows"],
+         "symbols": row["symbols"],
+         "first": _fmt_ts(row["first_ts"]),
+         "last": _fmt_ts(row["last_ts"]),
+         "gap_bars": row["gap_bars"],
+         "latest_day_coverage": (
+             "—" if row["latest_day_bucket_coverage"] is None
+             else f"{row['latest_day_bucket_coverage']:.1%}")}
+        for row in cont.get("layers", [])]),
+        use_container_width=True, hide_index=True)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Protected event windows",
+              f"{cont.get('protected_event_windows', 0)}")
+    c2.metric("DB size", f"{cont.get('db_bytes', 0) / 1024 / 1024:.1f} MiB")
+    c3.metric("Freelist (reusable)",
+              f"{cont.get('freelist_bytes', 0) / 1024 / 1024:.1f} MiB")
+    if cont.get("worst_symbol_gaps"):
+        st.dataframe(pd.DataFrame(cont["worst_symbol_gaps"]),
+                     use_container_width=True, hide_index=True)
+    st.caption(cont.get("note", ""))
+
     st.markdown("#### Duplicates (defensive; UNIQUE(symbol, ts) enforced)")
     st.dataframe(pd.DataFrame([
         {"table": t, "duplicates": v["duplicates"],

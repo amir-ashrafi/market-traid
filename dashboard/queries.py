@@ -26,6 +26,8 @@ ROW_COUNT_TABLES = (
     "lbank_funding",
     "ext_oi", "ext_funding", "symbol_mapping", "divergence_events",
     "data_quality", "collector_health",
+    "market_bars_1m", "market_bars_5m", "book_agg_1m", "ext_oi_agg_1m",
+    "protected_event_windows", "aggregation_coverage", "retention_runs",
 )
 GROWTH_TABLES = ("lbank_market", "lbank_orderbook", "lbank_funding")
 
@@ -239,6 +241,7 @@ def data_quality(conn: sqlite3.Connection, db_path: str | Path,
             "book_age": storage_view.book_age_distribution(
                 now_ms, s.book_stale_after_s),
             "symbol_history": storage_view.symbol_history_coverage(),
+            "continuity": continuity_status(conn),
             "gap_window_s": gap_window_s}
 
 
@@ -510,3 +513,35 @@ def backtest_status(signals_db_path: str | Path) -> dict[str, Any]:
         return out
     finally:
         conn.close()
+
+
+def continuity_status(conn: sqlite3.Connection,
+                      days: int = 7) -> dict[str, Any]:
+    """S4.1 continuity/coverage summary (read-only, bounded).
+
+    Raw recent data + indefinite 1m/5m aggregates + protected raw
+    event windows. Missing aggregate tables (pre-S4.1 DB) report zeros
+    instead of crashing; nothing is created or migrated here."""
+    from data.retention import continuity_report
+
+    report = continuity_report(conn, days=days)
+    layers = []
+    for layer, info in report["layers"].items():
+        per_day = info.get("per_day") or []
+        layers.append({
+            "layer": layer, "rows": info["rows"],
+            "symbols": info["symbols"],
+            "first_ts": info["first_ts"], "last_ts": info["last_ts"],
+            "gap_bars": info["gap_bars"],
+            "latest_day_bucket_coverage": (
+                per_day[-1]["bucket_coverage"] if per_day else None),
+        })
+    return {
+        "layers": layers,
+        "worst_symbol_gaps": report["worst_symbol_gaps"],
+        "protected_event_windows": report["protected_event_windows"],
+        "db_bytes": report["bytes"]["db_bytes"],
+        "freelist_bytes": report["bytes"]["freelist_bytes"],
+        "table_bytes": report["bytes"]["table_bytes"],
+        "note": report["note"],
+    }

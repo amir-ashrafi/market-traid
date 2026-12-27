@@ -121,6 +121,10 @@ class Storage:
         self._migrate_timestamp_columns()
         self._migrate_external_metadata()
         self._create_s2_indexes_and_views()
+        # S4.1 aggregate/retention tables (created empty; building
+        # aggregates and pruning stay explicit via retention.py).
+        from data.retention import ensure_schema as _ensure_retention
+        _ensure_retention(self.conn)
         self.conn.commit()
         # Latest stored funding row per symbol: change-only inserts + 1/h
         # heartbeat. Loaded lazily from the DB (works after a restart);
@@ -744,8 +748,9 @@ class Storage:
         return out
 
     def compact_orderbook(self, before_ts_ms: int) -> int:
-        """Retention/compaction: delete order-book snapshots older than
-        before_ts_ms. Disabled by default (settings.orderbook_retention_s=0)."""
+        """DEPRECATED low-level delete (pre-S4.1). The collector no
+        longer calls this: pruning must go through data.retention
+        (verified aggregates, protected windows, dry-run default)."""
         with self._write_txn():
             before = self.conn.total_changes
             self.conn.execute(
@@ -753,8 +758,8 @@ class Storage:
         return self.conn.total_changes - before
 
     def downsample_table(self, table: str, before_ts_ms: int) -> int:
-        """Downsample retention (owner proposal, default off): keep only the
-        LAST row per (symbol, minute) for rows older than before_ts_ms."""
+        """DEPRECATED low-level downsample (pre-S4.1). The collector no
+        longer calls this; see compact_orderbook note."""
         assert table in ("lbank_market", "lbank_orderbook", "lbank_funding")
         with self._write_txn():
             before = self.conn.total_changes
@@ -779,7 +784,10 @@ class Storage:
             base = name
             for tbl in ("lbank_market", "lbank_funding", "lbank_orderbook",
                         "lbank_symbols", "symbol_history", "ext_oi",
-                        "ext_funding"):
+                        "ext_funding", "market_bars_1m", "market_bars_5m",
+                        "book_agg_1m", "ext_oi_agg_1m",
+                        "protected_event_windows", "aggregation_coverage",
+                        "retention_runs"):
                 if name.startswith(tbl) or name == tbl:
                     base = tbl
                     break
@@ -936,7 +944,10 @@ class Storage:
         for table in ("lbank_symbols", "symbol_history", "lbank_market",
                       "lbank_orderbook",
                       "lbank_funding", "ext_oi", "ext_funding", "symbol_mapping",
-                      "divergence_events", "data_quality", "collector_health"):
+                      "divergence_events", "data_quality", "collector_health",
+                      "market_bars_1m", "market_bars_5m", "book_agg_1m",
+                      "ext_oi_agg_1m", "protected_event_windows",
+                      "aggregation_coverage", "retention_runs"):
             out[table] = (self.conn.execute(
                 f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                 if self._table_exists(table) else 0)

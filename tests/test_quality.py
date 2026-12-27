@@ -174,16 +174,23 @@ def test_retention_disabled_by_default_in_collector(tmp_path):
     collector.storage.close()
 
 
-def test_downsample_retention_keeps_last_per_minute(tmp_path):
-    s = Settings(min_request_interval_s=0.0, retention_full_days=1.0)
+def test_legacy_retention_settings_never_delete_in_collector(tmp_path):
+    # S4.1: pre-S4.1 retention settings are deprecated/ignored; the
+    # collector must never delete data silently. Pruning is explicit
+    # via retention.py after verified aggregation.
+    s = Settings(min_request_interval_s=0.0, retention_full_days=1.0,
+                 orderbook_retention_s=1.0)
     collector = _make_collector(tmp_path, settings=s)
-    # rows older than 1 day within the same minute -> only last kept
-    old = 1_000_000  # same minute, 3 rows
+    old = 1_000_000
     collector.storage.save_orderbook(book("X", old))
     collector.storage.save_orderbook(book("X", old + 1_000))
     collector.storage.save_orderbook(book("X", old + 2_000))
     collector._quality_cycle()
-    assert collector.storage.row_counts()["lbank_orderbook"] == 1
+    assert collector.storage.row_counts()["lbank_orderbook"] == 3
+    rows = collector.storage.conn.execute(
+        "SELECT metric FROM data_quality WHERE component='retention'"
+    ).fetchall()
+    assert rows == [("legacy_settings_ignored",)]
     collector.storage.close()
 
 
