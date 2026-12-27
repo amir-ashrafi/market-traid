@@ -11,7 +11,7 @@ Parsed against recorded fixtures + official docs; treat outputs as
 """
 from __future__ import annotations
 
-import asyncio
+import time
 from typing import Any, Optional, Sequence
 
 import httpx
@@ -93,24 +93,17 @@ class BybitSource(ExternalSource):
                  base_url: str = BYBIT_REST_BASE) -> None:
         super().__init__(settings, transport)
         self.rate_limit_s = settings.bybit_rate_limit_s
-        self._client = httpx.AsyncClient(base_url=base_url, timeout=15.0,
-                                         transport=transport)
-        self._last_ts = 0.0
-        self.last_error: Optional[str] = None
+        self._http = self._resilient(base_url, self.rate_limit_s, transport)
+
+    @property
+    def policy(self):
+        return self._http.policy
 
     async def aclose(self) -> None:
-        await self._client.aclose()
-
-    async def _pace(self) -> None:
-        now = asyncio.get_running_loop().time()
-        wait = self.rate_limit_s - (now - self._last_ts)
-        if wait > 0:
-            await asyncio.sleep(wait)
-        self._last_ts = asyncio.get_running_loop().time()
+        await self._http.aclose()
 
     async def _get(self, path: str, params: dict[str, Any]) -> dict:
-        await self._pace()
-        resp = await self._client.get(path, params=params)
+        resp = await self._http.get(path, params=params)
         self.last_error = None
         if is_retryable_status(resp.status_code):
             self.last_error = f"http {resp.status_code}"
@@ -128,7 +121,7 @@ class BybitSource(ExternalSource):
         oi: dict[str, ExtOIPoint] = {}
         funding: dict[str, ExtFundingPoint] = {}
         prices: dict[str, float] = {}
-        now_ms = int(asyncio.get_running_loop().time() * 1000)
+        now_ms = int(time.time() * 1000)  # epoch ms, never monotonic
         for symbol in ext_symbols:
             body = await self._get("/v5/market/tickers",
                                    {"category": "linear", "symbol": symbol.upper()})

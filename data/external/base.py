@@ -4,17 +4,25 @@ Everything produced by these adapters is "external reference — NOT LBank data"
 They must degrade gracefully: any failure returns/raises and the caller flips
 the system to core mode. Unofficial endpoints are forbidden here; only the
 official public, read-only, key-free REST APIs are used.
+
+Resilience (rate limiter, backoff + Retry-After, circuit breaker) is the
+shared implementation in data/resilience.py, wired into every adapter.
 """
 from __future__ import annotations
 
 import abc
-import time
 from typing import Optional, Protocol, Sequence
 
 import httpx
 
 from config.settings import Settings
 from data.models import ExtFundingPoint, ExtOIPoint, MappingRecord
+from data.resilience import (  # noqa: F401  (re-exported for compatibility)
+    CircuitOpenError,
+    ResilientHttpClient,
+    RetryPolicy,
+    is_retryable_status,
+)
 
 EXTERNAL_LABEL = "external reference — NOT LBank data"
 
@@ -33,6 +41,18 @@ class ExternalSource(abc.ABC):
                  transport: Optional[httpx.AsyncBaseTransport] = None) -> None:
         self.settings = settings
         self.transport = transport
+        self.last_error: Optional[str] = None
+
+    def _resilient(self, base_url: str, min_interval_s: float,
+                   transport: Optional[httpx.AsyncBaseTransport],
+                   clock=None, sleep=None, rng=None) -> ResilientHttpClient:
+        return ResilientHttpClient(
+            self.settings, self.name,
+            httpx.AsyncClient(base_url=base_url, timeout=15.0,
+                              transport=transport),
+            min_interval_s=min_interval_s,
+            clock=clock, sleep=sleep, rng=rng,
+        )
 
     @abc.abstractmethod
     async def fetch_oi_history(
@@ -49,61 +69,6 @@ class ExternalSource(abc.ABC):
 
     async def aclose(self) -> None:  # pragma: no cover - default no-op
         return None
-
-
-class RetryPolicy:
-    """Shared resilience: backoff with jitter on 403/429/5xx,
-    circuit breaker pauses `pause_s` after `threshold` consecutive 403s."""
-
-    def __init__(self, settings: Settings, source: str, rng=None) -> None:
-        import random
-
-        self.settings = settings
-        self.source = source
-        self._rng = rng or random.Random()
-        self.consecutive_403 = 0
-        self.open_until = 0.0
-        self.last_error: Optional[str] = None
-
-    def is_open(self, now: Optional[float] = None) -> bool:
-        now = self._now(now)
-        return now < self.open_until
-
-    def seconds_remaining(self, now: Optional[float] = None) -> float:
-        now = self._now(now)
-        return max(0.0, self.open_until - now)
-
-    def record_403(self, now: Optional[float] = None) -> bool:
-        """Returns True if the breaker just opened."""
-        self.consecutive_403 += 1
-        self.last_error = "403"
-        if self.consecutive_403 >= self.settings.circuit_breaker_threshold:
-            self.open_until = self._now(now) + self.settings.circuit_breaker_pause_s
-            self.consecutive_403 = 0
-            return True
-        return False
-
-    def record_success(self) -> None:
-        self.consecutive_403 = 0
-        self.last_error = None
-
-    def next_delay(self, attempt: int, now: Optional[float] = None) -> float:
-        from data.lbank_client import jitter_backoff
-
-        return jitter_backoff(
-            attempt,
-            self.settings.backoff_base_s,
-            self.settings.backoff_max_s,
-            self.settings.backoff_jitter_frac,
-            self._rng,
-        )
-
-    def _now(self, override: Optional[float]) -> float:
-        return override if override is not None else time.monotonic()
-
-
-def is_retryable_status(status: int) -> bool:
-    return status in (403, 429, 500, 502, 503, 504)
 
 
 def mapping_coverage(records: Sequence[MappingRecord]) -> float:

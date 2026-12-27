@@ -6,11 +6,12 @@ for LBank data in code, logs, reports, or dashboards.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Iterator, Optional, Sequence
 
 from data.models import (
     ExtFundingPoint, ExtOIPoint, MappingRecord, MarketSnapshot,
@@ -78,11 +79,18 @@ class Storage:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.path))
+        # WAL + NORMAL sync: fast batch writes, safe against process crash
+        # (only an OS/power failure can lose the last committed cycle).
         self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.executescript(SCHEMA)
         self._migrate_orderbook_is_valid()
         self._migrate_symbols_need_suspend()
+        self._migrate_timestamp_columns()
+        self._create_s2_indexes_and_views()
         self.conn.commit()
+        self._txn_depth = 0
         # Latest stored funding row per symbol: change-only inserts + 1/h
         # heartbeat. Loaded lazily from the DB (works after a restart).
         self._funding_cache: dict[str, Optional[tuple[int, Optional[float],
@@ -112,6 +120,77 @@ class Storage:
             "WHERE best_bid IS NULL OR best_ask IS NULL OR best_bid<=0 "
             "OR best_ask<=0 OR best_bid>=best_ask")
 
+    def _migrate_timestamp_columns(self) -> None:
+        """S2.0: split request/recv timestamps. Legacy rows keep their
+        request-start ts, get recv_ts=NULL and ts_quality='request_start'
+        (conservative: backtests must lag them); rows are never deleted."""
+        for table in ("lbank_market", "lbank_orderbook"):
+            cols = [r[1] for r in self.conn.execute(
+                f"PRAGMA table_info({table})").fetchall()]
+            if "request_ts" not in cols:
+                self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN request_ts INTEGER")
+            if "recv_ts" not in cols:
+                self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN recv_ts INTEGER")
+            if "ts_quality" not in cols:
+                self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN ts_quality TEXT "
+                    "NOT NULL DEFAULT 'request_start'")
+
+    def _create_s2_indexes_and_views(self) -> None:
+        """Indexes for latest-batch / per-symbol / valid-only queries, and
+        safe VIEWs so legacy invalid rows cannot contaminate default reads:
+        analysis should read lbank_orderbook_valid, and recv-stamped market
+        rows are available as lbank_market_recv."""
+        self.conn.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_lbank_market_ts
+            ON lbank_market(ts);
+        CREATE INDEX IF NOT EXISTS idx_lbank_orderbook_ts
+            ON lbank_orderbook(ts);
+        CREATE INDEX IF NOT EXISTS idx_lbank_orderbook_valid_symbol_ts
+            ON lbank_orderbook(symbol, ts) WHERE is_valid=1;
+        CREATE INDEX IF NOT EXISTS idx_data_quality_component_metric_ts
+            ON data_quality(component, metric, ts);
+        CREATE INDEX IF NOT EXISTS idx_collector_health_source_ts
+            ON collector_health(source, ts);
+        CREATE VIEW IF NOT EXISTS lbank_orderbook_valid AS
+            SELECT * FROM lbank_orderbook WHERE is_valid=1;
+        CREATE VIEW IF NOT EXISTS lbank_market_recv AS
+            SELECT * FROM lbank_market WHERE ts_quality='recv';
+        """)
+
+    @contextlib.contextmanager
+    def _write_txn(self) -> Iterator[None]:
+        """Re-entrant write transaction: nested save_* calls join the outer
+        transaction, so one collector cycle commits exactly once."""
+        if self._txn_depth > 0:
+            self._txn_depth += 1
+            try:
+                yield
+            finally:
+                self._txn_depth -= 1
+            return
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN")
+        # else: a raw conn.execute() already opened a transaction; join it
+        # and commit everything together at the outermost exit
+        self._txn_depth = 1
+        try:
+            yield
+        except BaseException:
+            self.conn.rollback()
+            raise
+        else:
+            self.conn.commit()
+        finally:
+            self._txn_depth = 0
+
+    def transaction(self) -> contextlib.AbstractContextManager[None]:
+        """Public handle so the collector can wrap a whole cycle's writes
+        (market rows + quality metrics) in a single transaction."""
+        return self._write_txn()
+
     def close(self) -> None:
         self.conn.close()
 
@@ -122,7 +201,7 @@ class Storage:
                  s.max_order_volume, s.min_order_cost, s.max_leverage,
                  s.price_limit_upper, s.price_limit_lower, s.need_suspend)
                 for s in symbols]
-        with self.conn:
+        with self._write_txn():
             self.conn.executemany(
                 "INSERT OR REPLACE INTO lbank_symbols "
                 "(ts, symbol, base, price_tick, volume_tick, min_order_volume, "
@@ -152,7 +231,8 @@ class Storage:
         rows = [(s.ts_ms, s.symbol, s.last_price, s.marked_price, s.underlying_price,
                  s.funding_rate, s.next_fee_time_ms, s.fee_interval_s, s.volume_24h,
                  s.turnover_24h, s.open_24h, s.high_24h, s.low_24h,
-                 s.last_time_s, s.instrument_status) for s in snaps]
+                 s.last_time_s, s.instrument_status,
+                 s.request_ts_ms, s.recv_ts_ms, s.ts_quality) for s in snaps]
         fund_rows = []
         for s in snaps:
             if s.funding_rate is None:
@@ -166,10 +246,15 @@ class Storage:
                                   s.next_fee_time_ms, s.fee_interval_s))
                 self._funding_cache[s.symbol] = (
                     s.ts_ms, s.funding_rate, s.next_fee_time_ms)
-        with self.conn:
+        with self._write_txn():
             before = self.conn.total_changes
             self.conn.executemany(
-                "INSERT OR IGNORE INTO lbank_market VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO lbank_market "
+                "(ts, symbol, last_price, marked_price, underlying_price, "
+                " funding_rate, next_fee_time_ms, fee_interval_s, volume_24h, "
+                " turnover_24h, open_24h, high_24h, low_24h, last_time_s, "
+                " instrument_status, request_ts, recv_ts, ts_quality) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 rows)
             market_end = self.conn.total_changes
             self.conn.executemany(
@@ -190,14 +275,16 @@ class Storage:
             "bids": [[lv.price, lv.volume, lv.orders] for lv in snap.bids],
             "asks": [[lv.price, lv.volume, lv.orders] for lv in snap.asks],
         })
-        with self.conn:
+        with self._write_txn():
             before = self.conn.total_changes
             self.conn.execute(
                 "INSERT OR IGNORE INTO lbank_orderbook "
                 "(ts, symbol, depth, best_bid, best_ask, mid, imbalance, "
-                " payload, is_valid) VALUES (?,?,?,?,?,?,?,?,1)",
+                " payload, is_valid, request_ts, recv_ts, ts_quality) "
+                "VALUES (?,?,?,?,?,?,?,?,1,?,?,?)",
                 (snap.ts_ms, snap.symbol, snap.depth, snap.best_bid, snap.best_ask,
-                 snap.mid, snap.imbalance(snap.depth), payload))
+                 snap.mid, snap.imbalance(snap.depth), payload,
+                 snap.request_ts_ms, snap.recv_ts_ms, snap.ts_quality))
         return self.conn.total_changes - before
 
     def orderbook_validity(self) -> dict[str, int]:
@@ -211,7 +298,7 @@ class Storage:
     def compact_orderbook(self, before_ts_ms: int) -> int:
         """Retention/compaction: delete order-book snapshots older than
         before_ts_ms. Disabled by default (settings.orderbook_retention_s=0)."""
-        with self.conn:
+        with self._write_txn():
             before = self.conn.total_changes
             self.conn.execute(
                 "DELETE FROM lbank_orderbook WHERE ts < ?", (before_ts_ms,))
@@ -221,7 +308,7 @@ class Storage:
         """Downsample retention (owner proposal, default off): keep only the
         LAST row per (symbol, minute) for rows older than before_ts_ms."""
         assert table in ("lbank_market", "lbank_orderbook", "lbank_funding")
-        with self.conn:
+        with self._write_txn():
             before = self.conn.total_changes
             self.conn.execute(
                 f"DELETE FROM {table} WHERE ts < ? AND EXISTS ("
@@ -254,13 +341,13 @@ class Storage:
     def save_ext_oi(self, points: Iterable[ExtOIPoint]) -> None:
         rows = [(p.ts_ms, p.exchange, p.symbol_ext, p.symbol_lbank, p.oi,
                  p.oi_value, p.interval, EXTERNAL_LABEL) for p in points]
-        with self.conn:
+        with self._write_txn():
             self.conn.executemany("INSERT INTO ext_oi VALUES (?,?,?,?,?,?,?,?)", rows)
 
     def save_ext_funding(self, points: Iterable[ExtFundingPoint]) -> None:
         rows = [(p.ts_ms, p.exchange, p.symbol_ext, p.symbol_lbank, p.rate,
                  EXTERNAL_LABEL) for p in points]
-        with self.conn:
+        with self._write_txn():
             self.conn.executemany("INSERT INTO ext_funding VALUES (?,?,?,?,?,?)", rows)
 
     # --- mapping / divergence / health / quality ---
@@ -268,13 +355,13 @@ class Storage:
         ts = ts or int(time.time() * 1000)
         rows = [(ts, r.lbank_symbol, r.exchange, r.status, r.ext_symbol, r.base,
                  r.multiplier, r.price_check_pct, r.reason) for r in records]
-        with self.conn:
+        with self._write_txn():
             self.conn.executemany(
                 "INSERT INTO symbol_mapping VALUES (?,?,?,?,?,?,?,?,?)", rows)
 
     def save_divergence(self, ts: int, symbol_lbank: str, exchange: str,
                         pct: float, sustained_s: float) -> None:
-        with self.conn:
+        with self._write_txn():
             self.conn.execute(
                 "INSERT INTO divergence_events VALUES (?,?,?,?,?,?)",
                 (ts, symbol_lbank, exchange, pct, sustained_s, EXTERNAL_LABEL))
@@ -282,15 +369,28 @@ class Storage:
     def save_quality(self, component: str, metric: str, value: float,
                      detail: str = "", ts: Optional[int] = None) -> None:
         ts = ts or int(time.time() * 1000)
-        with self.conn:
+        with self._write_txn():
             self.conn.execute(
                 "INSERT INTO data_quality VALUES (?,?,?,?,?)",
                 (ts, component, metric, value, detail))
 
+    def save_quality_many(
+            self, rows: Sequence[tuple[str, str, float, str]],
+            ts: Optional[int] = None) -> None:
+        """Batch-insert (component, metric, value, detail) quality rows in
+        ONE transaction (the per-cycle bookkeeping path)."""
+        if not rows:
+            return
+        ts = ts or int(time.time() * 1000)
+        with self._write_txn():
+            self.conn.executemany(
+                "INSERT INTO data_quality VALUES (?,?,?,?,?)",
+                [(ts, c, m, v, d) for c, m, v, d in rows])
+
     def save_health(self, source: str, status: str, detail: str = "",
                     ts: Optional[int] = None) -> None:
         ts = ts or int(time.time() * 1000)
-        with self.conn:
+        with self._write_txn():
             self.conn.execute(
                 "INSERT INTO collector_health VALUES (?,?,?,?)", (ts, source, status, detail))
 

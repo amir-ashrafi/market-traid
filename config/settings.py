@@ -3,6 +3,10 @@
 Defaults are conservative per owner mandate:
 1 req/s sequential, backoff with jitter on 403/429/5xx,
 circuit breaker pauses 5 min after 3 consecutive 403s.
+
+Invalid values fail loudly at startup (ValueError naming the key) instead
+of silently falling back: a mistyped .env must never quietly change the
+trading mode or disable a safety limit.
 """
 from __future__ import annotations
 
@@ -11,6 +15,28 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off", ""}
+TRADING_MODES = ("signal_only", "paper", "live")
+
+
+def _parse_env_value(raw: str) -> str:
+    """Parse one .env value: inline comments are stripped for unquoted
+    values (``true  # note`` -> ``true``); quoted values keep ``#`` and
+    spaces verbatim (``"a # b"`` -> ``a # b``)."""
+    value = raw.strip()
+    if value[:1] in ("'", '"'):
+        quote = value[0]
+        end = value.find(quote, 1)
+        if end != -1:
+            return value[1:end]
+        return value[1:]  # unterminated quote: take the rest literally
+    # unquoted: a '#' preceded by whitespace (or at the start) opens a comment
+    for i, ch in enumerate(value):
+        if ch == "#" and (i == 0 or value[i - 1] in " \t"):
+            return value[:i].rstrip()
+    return value
 
 
 def _load_env_file(path: Path) -> None:
@@ -21,37 +47,51 @@ def _load_env_file(path: Path) -> None:
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
         key, _, value = line.partition("=")
-        key, value = key.strip(), value.strip().strip('"').strip("'")
-        os.environ.setdefault(key, value)
+        key = key.strip()
+        if key:
+            os.environ.setdefault(key, _parse_env_value(value))
 
 
 _load_env_file(REPO_ROOT / ".env")
 
 
 def _env_str(key: str, default: str) -> str:
-    return os.environ.get(key, default)
+    return os.environ.get(key, default).strip()
 
 
 def _env_bool(key: str, default: bool) -> bool:
     raw = os.environ.get(key)
     if raw is None:
         return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
+    norm = raw.strip().lower()
+    if norm in _TRUE:
+        return True
+    if norm in _FALSE:
+        return False
+    raise ValueError(f"{key}={raw!r} is not a boolean (use true/false)")
 
 
 def _env_float(key: str, default: float) -> float:
-    try:
-        return float(os.environ.get(key, default))
-    except ValueError:
+    raw = os.environ.get(key)
+    if raw is None or raw.strip() == "":
         return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"{key}={raw!r} is not a number") from None
 
 
 def _env_int(key: str, default: int) -> int:
-    try:
-        return int(os.environ.get(key, default))
-    except ValueError:
+    raw = os.environ.get(key)
+    if raw is None or raw.strip() == "":
         return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{key}={raw!r} is not an integer") from None
 
 
 LBANK_REST_BASE = "https://lbkperp.lbank.com"
@@ -67,7 +107,7 @@ class Settings:
     live_trading: bool = field(default_factory=lambda: _env_bool("LIVE_TRADING", False))
     live_ack: bool = field(default_factory=lambda: _env_bool("LIVE_TRADING_ACK", False))
 
-    # --- pacing (owner-mandated conservative defaults) ---
+    # --- pacing / resilience (owner-mandated conservative defaults) ---
     min_request_interval_s: float = field(
         default_factory=lambda: _env_float("MIN_REQUEST_INTERVAL_S", 1.0)
     )
@@ -81,6 +121,11 @@ class Settings:
     )
     circuit_breaker_pause_s: float = field(
         default_factory=lambda: _env_float("CIRCUIT_BREAKER_PAUSE_S", 300.0)
+    )
+    # retries after the first attempt for 403/429/5xx + transport errors;
+    # the circuit breaker can still cut a retry sequence short.
+    http_max_retries: int = field(
+        default_factory=lambda: _env_int("HTTP_MAX_RETRIES", 3)
     )
 
     # --- external reference layer (Bybit primary, Binance secondary) ---
@@ -128,6 +173,41 @@ class Settings:
         default_factory=lambda: _env_float("RETENTION_FULL_DAYS", 0.0)
     )  # 0 = downsample retention OFF; >0: tables older than N days are
     # downsampled to the last row per (symbol, minute)
+
+    def __post_init__(self) -> None:
+        def check(cond: bool, msg: str) -> None:
+            if not cond:
+                raise ValueError(f"invalid settings: {msg}")
+
+        check(self.trading_mode in TRADING_MODES,
+              f"TRADING_MODE={self.trading_mode!r} not in {TRADING_MODES}")
+        check(self.min_request_interval_s >= 0,
+              "MIN_REQUEST_INTERVAL_S must be >= 0")
+        check(self.backoff_base_s >= 0, "BACKOFF_BASE_S must be >= 0")
+        check(self.backoff_max_s >= self.backoff_base_s,
+              "BACKOFF_MAX_S must be >= BACKOFF_BASE_S")
+        check(0.0 <= self.backoff_jitter_frac <= 1.0,
+              "BACKOFF_JITTER_FRAC must be in [0, 1]")
+        check(self.circuit_breaker_threshold >= 1,
+              "CIRCUIT_BREAKER_THRESHOLD must be >= 1")
+        check(self.circuit_breaker_pause_s >= 0,
+              "CIRCUIT_BREAKER_PAUSE_S must be >= 0")
+        check(0 <= self.http_max_retries <= 10,
+              "HTTP_MAX_RETRIES must be in [0, 10]")
+        check(self.external_staleness_s > 0, "EXTERNAL_STALENESS_S must be > 0")
+        check(self.bybit_rate_limit_s >= 0, "BYBIT_RATE_LIMIT_S must be >= 0")
+        check(self.binance_rate_limit_s >= 0, "BINANCE_RATE_LIMIT_S must be >= 0")
+        check(0.0 < self.mapping_price_tolerance < 1.0,
+              "MAPPING_PRICE_TOLERANCE must be in (0, 1)")
+        check(self.divergence_threshold >= 0, "DIVERGENCE_THRESHOLD must be >= 0")
+        check(self.divergence_sustain_s >= 0, "DIVERGENCE_SUSTAIN_S must be >= 0")
+        check(self.deep_book_symbols >= 1, "DEEP_BOOK_SYMBOLS must be >= 1")
+        check(self.orderbook_depth >= 1, "ORDERBOOK_DEPTH must be >= 1")
+        check(self.market_interval_s > 0, "MARKET_INTERVAL_S must be > 0")
+        check(self.gap_multiplier >= 1, "GAP_MULTIPLIER must be >= 1")
+        check(self.book_pause_s >= 0, "BOOK_PAUSE_S must be >= 0")
+        check(self.orderbook_retention_s >= 0, "ORDERBOOK_RETENTION_S must be >= 0")
+        check(self.retention_full_days >= 0, "RETENTION_FULL_DAYS must be >= 0")
 
     def assert_safe_mode(self) -> None:
         if self.trading_mode == "live" and not (self.live_trading and self.live_ack):

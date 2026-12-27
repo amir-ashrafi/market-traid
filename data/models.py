@@ -28,6 +28,10 @@ class SymbolInfo:
 @dataclass(frozen=True)
 class MarketSnapshot:
     symbol: str
+    # ts_ms is the RECEIVE time for new rows (ts_quality="recv"): the moment
+    # the response arrived, never request start, so features built on ts_ms
+    # cannot look ahead. Legacy rows keep their request-start ts and are
+    # marked ts_quality="request_start" (see data/storage.py migration).
     ts_ms: int
     last_price: Optional[float]
     marked_price: Optional[float]
@@ -42,6 +46,9 @@ class MarketSnapshot:
     low_24h: Optional[float]
     last_time_s: Optional[int]
     instrument_status: Optional[str]
+    request_ts_ms: Optional[int] = None
+    recv_ts_ms: Optional[int] = None
+    ts_quality: str = "request_start"
 
 
 @dataclass(frozen=True)
@@ -54,10 +61,13 @@ class OrderBookLevel:
 @dataclass(frozen=True)
 class OrderBookSnapshot:
     symbol: str
-    ts_ms: int
+    ts_ms: int  # receive time for new rows; see MarketSnapshot note
     depth: int
     bids: tuple[OrderBookLevel, ...]
     asks: tuple[OrderBookLevel, ...]
+    request_ts_ms: Optional[int] = None
+    recv_ts_ms: Optional[int] = None
+    ts_quality: str = "request_start"
 
     @property
     def best_bid(self) -> Optional[float]:

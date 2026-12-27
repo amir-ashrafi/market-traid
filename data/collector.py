@@ -30,7 +30,9 @@ from data.external.bybit import BybitSource
 from data.external.divergence import DivergenceEvent, DivergenceTracker
 from data.external.mapping import SymbolMapper
 from data.lbank_client import LBankClient, parse_instrument, parse_market
-from data.models import ExtFundingPoint, ExtOIPoint, MappingRecord, SymbolInfo
+from data.models import (ExtFundingPoint, ExtOIPoint, MappingRecord,
+                         MarketSnapshot, SymbolInfo)
+from data.quality import IncrementalGapTracker, expected_interval_s
 from data.storage import Storage
 
 log = logging.getLogger("collector")
@@ -69,8 +71,18 @@ class Collector:
         # round-robin state for the order-book loop
         self._book_symbols: list[str] = []
         self._rr_index = 0
-        # consecutive empty/sanity-rejected books (pause circuit at 5)
+        # consecutive empty/sanity-rejected books (pause circuit at 5);
+        # network/HTTP errors and duplicates NEVER count toward it
         self._consecutive_bad = 0
+        # latest market snapshot per symbol, kept in memory so per-cycle
+        # bookkeeping never re-queries history (S2.0)
+        self._latest_market: dict[str, MarketSnapshot] = {}
+        # incremental gap detection: O(new rows) per cycle, seeded once
+        # from MAX(ts) per symbol (bounded by symbol count, not history)
+        self._gap_tracker = IncrementalGapTracker()
+        self._gap_tracker.seed(storage.conn, "lbank_market")
+        self._gap_tracker.seed(storage.conn, "lbank_orderbook",
+                               valid_only=True)
 
     # ---------- LBank ----------
     async def refresh_symbols(self) -> None:
@@ -80,23 +92,39 @@ class Collector:
         log.info("lbank symbols refreshed: %d", len(self.symbols))
 
     async def poll_market(self) -> int:
-        ts_ms = int(time.time() * 1000)
-        prev_symbols = {r[0] for r in self.storage.conn.execute(
-            "SELECT symbol FROM lbank_market "
-            "WHERE ts=(SELECT MAX(ts) FROM lbank_market)").fetchall()}
-        snaps = [parse_market(d, ts_ms) for d in await self.lbank.get_market_data()]
-        inserted, duplicates = self.storage.save_market(snaps)
-        if duplicates:
-            self.storage.save_quality("duplicates", "lbank_market", duplicates,
-                                      detail="rejected by UNIQUE(symbol, ts)")
-        stale = sum(1 for s in snaps if s.last_time_s and ts_ms / 1000 - s.last_time_s > 120)
-        self.storage.save_quality("lbank", "market_rows", inserted)
-        self.storage.save_quality("lbank", "stale_gt120s", stale)
-        # traceability: which symbols disappeared vs the previous cycle
-        missing = sorted(prev_symbols - {s.symbol for s in snaps})
-        self.storage.save_quality("lbank", "symbols_missing_vs_prev",
-                                  len(missing),
-                                  detail=",".join(missing[:50]))
+        prev_symbols = set(self._latest_market)
+        rows = await self.lbank.get_market_data()
+        # Stamp with RECEIVE time (after limiter wait + response), never
+        # request start: features on ts_ms cannot look ahead (S2.0).
+        recv_ts = getattr(self.lbank, "last_recv_ts_ms", None) \
+            or int(time.time() * 1000)
+        request_ts = getattr(self.lbank, "last_request_ts_ms", None)
+        snaps = [parse_market(d, recv_ts, request_ts_ms=request_ts,
+                              recv_ts_ms=recv_ts) for d in rows]
+        stale = sum(1 for sn in snaps
+                    if sn.last_time_s and recv_ts / 1000 - sn.last_time_s > 120)
+        missing = sorted(prev_symbols - {sn.symbol for sn in snaps})
+        quality_rows: list[tuple[str, str, float, str]] = []
+        with self.storage.transaction():
+            inserted, duplicates = self.storage.save_market(snaps)
+            if duplicates:
+                quality_rows.append(
+                    ("duplicates", "lbank_market", duplicates,
+                     "rejected by UNIQUE(symbol, ts)"))
+            quality_rows.append(("lbank", "market_rows", inserted, ""))
+            quality_rows.append(("lbank", "stale_gt120s", stale, ""))
+            # traceability: which symbols disappeared vs the previous cycle
+            quality_rows.append(
+                ("lbank", "symbols_missing_vs_prev", len(missing),
+                 ",".join(missing[:50])))
+            self.storage.save_quality_many(quality_rows, ts=recv_ts)
+        if inserted:
+            expected = expected_interval_s("lbank_market", self.settings)
+            for sn in snaps:
+                self._gap_tracker.observe(
+                    "lbank_market", sn.symbol, sn.ts_ms, expected,
+                    self.settings.gap_multiplier)
+            self._latest_market = {sn.symbol: sn for sn in snaps}
         if missing:
             log.warning("symbols missing vs previous cycle: %d (%s%s)",
                         len(missing), ", ".join(missing[:10]),
@@ -107,19 +135,29 @@ class Collector:
 
     # ---------- order-book loop (one symbol per request, round-robin) ----------
     def _refresh_book_symbols(self) -> None:
-        rows = self.storage.conn.execute(
-            "SELECT symbol FROM lbank_market "
-            "WHERE ts=(SELECT MAX(ts) FROM lbank_market) "
-            "ORDER BY turnover_24h DESC LIMIT ?", (self.settings.deep_book_symbols,)
-        ).fetchall()
-        self._book_symbols = [r[0] for r in rows]
+        if self._latest_market:
+            ranked = sorted(
+                self._latest_market.values(),
+                key=lambda sn: sn.turnover_24h or 0.0, reverse=True)
+            self._book_symbols = [
+                sn.symbol for sn in ranked[:self.settings.deep_book_symbols]]
+        else:
+            # restart before the first market poll: bounded latest-batch
+            # query (idx_lbank_market_ts), not a history scan
+            rows = self.storage.conn.execute(
+                "SELECT symbol FROM lbank_market "
+                "WHERE ts=(SELECT MAX(ts) FROM lbank_market) "
+                "ORDER BY turnover_24h DESC LIMIT ?",
+                (self.settings.deep_book_symbols,)).fetchall()
+            self._book_symbols = [r[0] for r in rows]
         self._rr_index = 0
 
     async def poll_one_book(self) -> int:
         """One round-robin order-book request. The global client limiter
         paces this at <=1 req/s. Return codes:
           1  stored
-          0  duplicate (UNIQUE(symbol, ts))
+          0  duplicate (UNIQUE(symbol, ts)) — never counts as a bad book
+         -4  network/HTTP/API error — never counts as a bad book
          -1  EMPTY book -> NEVER stored (bug of the first live run): loud
              log + data_quality 'empty_payload'; counts toward the pause
              circuit in _book_loop.
@@ -127,20 +165,24 @@ class Collector:
              counted as 'invalid_book', also counts toward the pause.
          -3  not ready yet (top-N list unavailable) — never counted."""
         if not self._book_symbols or self._rr_index >= len(self._book_symbols):
+            previous = self._book_symbols
             self._refresh_book_symbols()
+            if not self._book_symbols and previous:
+                self._book_symbols = previous  # keep last known top-N
         if not self._book_symbols:
             return -3  # not ready (no market rows yet) — NOT a failure
         symbol = self._book_symbols[self._rr_index % len(self._book_symbols)]
         self._rr_index += 1
-        ts_ms = int(time.time() * 1000)
         try:
+            # no ts argument: the client stamps receive time (S2.0)
             snap = await self.lbank.fetch_orderbook(
-                symbol, self.settings.orderbook_depth, ts_ms)
+                symbol, self.settings.orderbook_depth)
         except Exception as exc:  # degrade + log, never crash the loop
             log.warning("orderbook %s failed: %s", symbol, fmt_exc(exc))
             self.storage.save_health("lbank.orderbook", "error",
                                      f"{symbol}: {fmt_exc(exc)}")
-            return 0
+            return -4  # network/API error is NOT an empty/bad book
+        ts_ms = snap.ts_ms
         if not snap.bids and not snap.asks:
             # NEVER store an empty book (the first live run stored 5823 of
             # them because the fixture was invented). Loud error + counter;
@@ -157,6 +199,7 @@ class Collector:
         if stored == 0:
             self.storage.save_quality("duplicates", "lbank_orderbook", 1,
                                       detail="rejected by UNIQUE(symbol, ts)")
+            return 0  # duplicate: neither a bad book nor a reset
         elif stored == -1:
             log.error("SANITY-REJECTED order book for %s at ts=%s "
                       "(best_bid/best_ask missing or bid >= ask); NOT storing",
@@ -168,6 +211,10 @@ class Collector:
                                       self._consecutive_bad, detail=symbol)
             return -2
         self._consecutive_bad = 0
+        self._gap_tracker.observe(
+            "lbank_orderbook", symbol, snap.ts_ms,
+            expected_interval_s("lbank_orderbook", self.settings),
+            self.settings.gap_multiplier)
         return stored
 
     # ---------- mapping / external ----------
@@ -239,9 +286,13 @@ class Collector:
         self.storage.save_ext_funding(labeled_funding)
 
     def _divergence_check(self, exchange: str, ext_prices: dict[str, float]) -> None:
-        latest_lbank = dict(self.storage.conn.execute(
-            "SELECT symbol, last_price FROM lbank_market "
-            "WHERE ts=(SELECT MAX(ts) FROM lbank_market)").fetchall())
+        if self._latest_market:
+            latest_lbank = {sym: sn.last_price
+                            for sym, sn in self._latest_market.items()}
+        else:
+            latest_lbank = dict(self.storage.conn.execute(
+                "SELECT symbol, last_price FROM lbank_market "
+                "WHERE ts=(SELECT MAX(ts) FROM lbank_market)").fetchall())
         for rec in self.mapping.values():
             if rec.exchange != exchange or rec.ext_symbol not in ext_prices:
                 continue
@@ -274,38 +325,42 @@ class Collector:
 
     # ---------- quality bookkeeping ----------
     def _quality_cycle(self) -> None:
-        """Retention (optional), gap summary (per-table expected intervals),
-        defensive duplicate count."""
+        """Optional retention + incremental gap summary.
+
+        Per-cycle cost is O(symbols + new rows), independent of stored
+        history: gap state lives in IncrementalGapTracker (seeded once),
+        duplicates are counted at insert time, and full-history analysis
+        stays in report.py. All metrics land in one transaction."""
         now_ms = int(time.time() * 1000)
-        # raw-delete retention (default OFF)
-        if self.settings.orderbook_retention_s > 0:
-            deleted = self.storage.compact_orderbook(
-                now_ms - int(self.settings.orderbook_retention_s * 1000))
-            if deleted:
-                self.storage.save_quality("retention", "orderbook_deleted", deleted)
-        # downsample retention (default OFF): older than N days -> 1 row/min
-        if self.settings.retention_full_days > 0:
-            cutoff = now_ms - int(self.settings.retention_full_days * 86400 * 1000)
-            for table in ("lbank_market", "lbank_orderbook", "lbank_funding"):
-                deleted = self.storage.downsample_table(table, cutoff)
+        quality_rows: list[tuple[str, str, float, str]] = []
+        with self.storage.transaction():
+            # raw-delete retention (default OFF)
+            if self.settings.orderbook_retention_s > 0:
+                deleted = self.storage.compact_orderbook(
+                    now_ms - int(self.settings.orderbook_retention_s * 1000))
                 if deleted:
-                    self.storage.save_quality("retention",
-                                              f"{table}_downsampled", deleted)
-        # gap summaries with per-table expected intervals
-        from data.quality import duplicates_in_table, expected_interval_s, summarize_gaps
-        for table in ("lbank_market", "lbank_orderbook"):
-            expected = expected_interval_s(table, self.settings)
-            valid_only = table == "lbank_orderbook"
-            summary = summarize_gaps(self.storage.conn, table, expected,
-                                     self.settings.gap_multiplier,
-                                     valid_only=valid_only)
-            if summary["count"] > 0:
-                self.storage.save_quality("gaps", f"{table}_count", summary["count"])
-                self.storage.save_quality("gaps", f"{table}_worst_s",
-                                          summary["worst_gap_s"])
-            dups = duplicates_in_table(self.storage.conn, table)
-            if dups > 0:
-                self.storage.save_quality("duplicates", f"{table}_residual", dups)
+                    quality_rows.append(
+                        ("retention", "orderbook_deleted", deleted, ""))
+            # downsample retention (default OFF): older than N days -> 1/min
+            if self.settings.retention_full_days > 0:
+                cutoff = now_ms - int(
+                    self.settings.retention_full_days * 86400 * 1000)
+                for table in ("lbank_market", "lbank_orderbook",
+                              "lbank_funding"):
+                    deleted = self.storage.downsample_table(table, cutoff)
+                    if deleted:
+                        quality_rows.append(
+                            ("retention", f"{table}_downsampled", deleted, ""))
+            for table in ("lbank_market", "lbank_orderbook"):
+                summary = self._gap_tracker.summary(table)
+                if summary["count"] > 0:
+                    quality_rows.append(
+                        ("gaps", f"{table}_count", summary["count"],
+                         "incremental, since collector start"))
+                    quality_rows.append(
+                        ("gaps", f"{table}_worst_s", summary["worst_gap_s"],
+                         "incremental, since collector start"))
+            self.storage.save_quality_many(quality_rows, ts=now_ms)
 
     # ---------- drivers ----------
     async def run_once(self) -> dict[str, int]:
@@ -340,13 +395,15 @@ class Collector:
                 code = await self.poll_one_book()
             except Exception as exc:  # noqa: BLE001
                 log.error("book loop failed: %s", fmt_exc(exc))
-                code = 0
+                code = -4
             if code == 1:
                 consecutive_bad = 0
             elif code == -3:  # top-N not ready; wait for the market loop
                 await asyncio.sleep(0.05)
                 continue
-            else:
+            elif code in (-1, -2):
+                # ONLY genuine empty/sanity-rejected books count toward the
+                # pause; duplicates (0) and network/API errors (-4) do not
                 consecutive_bad += 1
                 if consecutive_bad >= 5:
                     pause = self.settings.book_pause_s
@@ -359,6 +416,15 @@ class Collector:
                         f"paused {pause:.0f}s")
                     await asyncio.sleep(pause)
                     consecutive_bad = 0
+                    continue
+            elif code == -4:
+                # if the circuit breaker is open, wait it out instead of
+                # spinning (and flooding health rows) against a dead API
+                policy = getattr(self.lbank, "policy", None)
+                remaining = policy.seconds_remaining() if policy else 0.0
+                if remaining > 0:
+                    await asyncio.sleep(
+                        min(remaining, max(self.settings.book_pause_s, 0.05)))
                     continue
             await asyncio.sleep(0.01)
 

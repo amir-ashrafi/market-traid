@@ -168,3 +168,61 @@ def duplicates_in_table(conn, table: str) -> int:
         f"SELECT COUNT(*) - COUNT(DISTINCT symbol || '|' || ts) FROM {table}"
     ).fetchone()
     return int(row[0]) if row else 0
+
+
+class IncrementalGapTracker:
+    """Per-cycle gap detection with O(new rows) cost, independent of how
+    much history the DB holds (S2.0).
+
+    State is one last-seen timestamp per (table, symbol), seeded once from
+    ``MAX(ts) GROUP BY symbol`` (index-backed, O(symbols)). Each observed
+    row is compared with the previous row for its symbol; gaps larger than
+    ``multiplier x expected_interval`` are counted. Full-history gap
+    analysis remains in detect_gaps()/report.py; the tracker only reports
+    gaps observed since it was seeded.
+    """
+
+    def __init__(self) -> None:
+        self._last_ts: dict[tuple[str, str], int] = {}
+        self._gap_count: dict[str, int] = {}
+        self._worst_gap_s: dict[str, float] = {}
+
+    def seed(self, conn, table: str, valid_only: bool = False) -> None:
+        """Load last-seen ts per symbol. Bounded by symbol count, not rows."""
+        if table not in GAP_TABLES:
+            raise ValueError(f"table must be one of {GAP_TABLES}")
+        where = "WHERE is_valid=1" if valid_only else ""
+        for symbol, max_ts in conn.execute(
+                f"SELECT symbol, MAX(ts) FROM {table} {where} GROUP BY symbol"):
+            if max_ts is not None:
+                self._last_ts[(table, symbol)] = int(max_ts)
+
+    def observe(self, table: str, symbol: str, ts_ms: int,
+                expected_interval: float, multiplier: int = 3) -> Optional[Gap]:
+        """Record one newly stored row; returns the Gap if this row reveals
+        one. Out-of-order/duplicate timestamps never create gaps and never
+        move last-seen backwards."""
+        key = (table, symbol)
+        prev = self._last_ts.get(key)
+        if prev is None or ts_ms > prev:
+            self._last_ts[key] = ts_ms
+        if prev is None or ts_ms <= prev:
+            return None
+        gap_ms = ts_ms - prev
+        if gap_ms <= expected_interval * multiplier * 1000:
+            return None
+        gap = Gap(table=table, symbol=symbol, gap_s=gap_ms / 1000.0,
+                  from_ts_ms=prev, to_ts_ms=ts_ms)
+        self._gap_count[table] = self._gap_count.get(table, 0) + 1
+        self._worst_gap_s[table] = max(
+            self._worst_gap_s.get(table, 0.0), gap.gap_s)
+        return gap
+
+    def summary(self, table: str) -> dict[str, float]:
+        """Gaps observed since seeding: count + worst gap (seconds)."""
+        return {"count": float(self._gap_count.get(table, 0)),
+                "worst_gap_s": self._worst_gap_s.get(table, 0.0)}
+
+    @property
+    def tracked_symbols(self) -> int:
+        return len(self._last_ts)

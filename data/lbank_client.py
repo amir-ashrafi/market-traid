@@ -3,24 +3,38 @@
 Base: https://lbkperp.lbank.com — public path /cfd/openApi/v1/pub.
 Gateway is a strict allowlist; anything else returns 403 (do not probe).
 
+All requests go through data.resilience.ResilientHttpClient: one global
+sequential limiter (settings.min_request_interval_s), backoff with jitter +
+Retry-After on 403/429/5xx, circuit breaker after repeated 403s.
+
 Private/authenticated endpoints are NOT implemented here (Stage 6).
 """
 from __future__ import annotations
 
-import asyncio
-import random
-from typing import Any, Optional, Protocol
+from typing import Any, Optional
 
 import httpx
 
 from config.settings import LBANK_PRODUCT_GROUP, LBANK_REST_BASE, Settings
 from data.models import MarketSnapshot, OrderBookLevel, OrderBookSnapshot, SymbolInfo
+from data.resilience import (  # noqa: F401  (re-exported for compatibility)
+    RETRYABLE_HTTP,
+    CircuitOpenError,
+    ResilientHttpClient,
+    jitter_backoff,
+)
 
-RETRYABLE_HTTP = {403, 429, 500, 502, 503, 504}
+__all__ = [
+    "LBankAPIError", "LBankClient", "parse_instrument", "parse_market",
+    "parse_orderbook", "jitter_backoff", "RETRYABLE_HTTP", "CircuitOpenError",
+]
 
 
-class Clock(Protocol):
-    def time(self) -> float: ...
+class LBankAPIError(RuntimeError):
+    """LBank returned an error envelope (or an unusable payload shape).
+
+    Raised instead of silently converting errors to empty data, so a failed
+    cycle can never masquerade as an empty-but-ok heartbeat."""
 
 
 def _f(v: Any) -> Optional[float]:
@@ -28,6 +42,32 @@ def _f(v: Any) -> Optional[float]:
         return None if v in (None, "") else float(v)
     except (TypeError, ValueError):
         return None
+
+
+def _check_envelope(body: Any, endpoint: str) -> dict:
+    """Validate the {"error_code":0,"msg":...,"success":true} envelope."""
+    if not isinstance(body, dict):
+        raise LBankAPIError(
+            f"LBank {endpoint}: expected JSON object, got {type(body).__name__}")
+    error_code = body.get("error_code")
+    if error_code not in (0, None) or body.get("success") is False \
+            or str(body.get("result", "")).lower() == "false":
+        raise LBankAPIError(
+            f"LBank {endpoint} error {error_code}: {body.get('msg')}")
+    return body
+
+
+def _data_list(body: dict, endpoint: str) -> list[dict]:
+    data = body.get("data")
+    if not isinstance(data, list):
+        raise LBankAPIError(
+            f"LBank {endpoint}: 'data' is {type(data).__name__}, expected list")
+    rows = [d for d in data if isinstance(d, dict)]
+    if not rows:
+        # An empty instrument/market list is never a legitimate success for
+        # the full SwapU universe; treat it as an API failure, not "ok".
+        raise LBankAPIError(f"LBank {endpoint}: empty data list")
+    return rows
 
 
 def parse_instrument(raw: dict) -> SymbolInfo:
@@ -50,16 +90,21 @@ def parse_instrument(raw: dict) -> SymbolInfo:
     )
 
 
-def parse_market(raw: dict, ts_ms: int) -> MarketSnapshot:
+def parse_market(raw: dict, ts_ms: int,
+                 request_ts_ms: Optional[int] = None,
+                 recv_ts_ms: Optional[int] = None) -> MarketSnapshot:
     """Verified against a raw real response (Nov 15 2026): fundingRate and
     positionFeeRate are BOTH present and equal (e.g. "0.00005", "0" for
     tokenized stocks); positionFeeTime is the funding interval in seconds
     (14400 crypto, 28800 stocks). Numbers are mixed string/numeric -> _f.
     fundingRate is preferred; the "or" fallback is safe because a "0" string
-    is truthy and a numeric 0 falls through to the equal positionFeeRate."""
+    is truthy and a numeric 0 falls through to the equal positionFeeRate.
+
+    ts_ms must be the receive time when recv_ts_ms is given; without timing
+    arguments the row is conservatively marked ts_quality="request_start"."""
     return MarketSnapshot(
         symbol=str(raw["symbol"]),
-        ts_ms=ts_ms,
+        ts_ms=recv_ts_ms if recv_ts_ms is not None else ts_ms,
         last_price=_f(raw.get("lastPrice")),
         marked_price=_f(raw.get("markedPrice")),
         underlying_price=_f(raw.get("underlyingPrice")),
@@ -73,10 +118,15 @@ def parse_market(raw: dict, ts_ms: int) -> MarketSnapshot:
         low_24h=_f(raw.get("lowestPrice")),
         last_time_s=_f(raw.get("lastTime")),
         instrument_status=str(raw.get("instrumentStatus", "")) or None,
+        request_ts_ms=request_ts_ms,
+        recv_ts_ms=recv_ts_ms,
+        ts_quality="recv" if recv_ts_ms is not None else "request_start",
     )
 
 
-def parse_orderbook(symbol: str, raw: dict, depth: int, ts_ms: int) -> OrderBookSnapshot:
+def parse_orderbook(symbol: str, raw: dict, depth: int, ts_ms: int,
+                    request_ts_ms: Optional[int] = None,
+                    recv_ts_ms: Optional[int] = None) -> OrderBookSnapshot:
     """Parse the REAL marketOrder response (owner-provided raw sample, Nov 15
     2026): payload lives under "data" as
     {"symbol": "BTCUSDT", "asks": [{"volume": "17.1036", "price": "64719.9",
@@ -117,54 +167,65 @@ def parse_orderbook(symbol: str, raw: dict, depth: int, ts_ms: int) -> OrderBook
     asks = levels(body.get("asks"))
     return OrderBookSnapshot(
         symbol=symbol,
-        ts_ms=ts_ms,
+        ts_ms=recv_ts_ms if recv_ts_ms is not None else ts_ms,
         depth=depth,
         bids=bids,
         asks=asks,
+        request_ts_ms=request_ts_ms,
+        recv_ts_ms=recv_ts_ms,
+        ts_quality="recv" if recv_ts_ms is not None else "request_start",
     )
 
 
 class LBankClient:
-    """Thin async client. Transport is injectable for offline fixture tests."""
+    """Thin async client over the shared resilience layer.
+
+    Transport is injectable for offline fixture tests. ``last_request_ts_ms``
+    / ``last_recv_ts_ms`` carry the timing of the most recent request so the
+    collector stamps rows with receive time (no look-ahead)."""
 
     def __init__(
         self,
         settings: Settings,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         base_url: str = LBANK_REST_BASE,
+        clock=None,
+        sleep=None,
+        wall_clock_ms=None,
+        rng=None,
     ) -> None:
         self.settings = settings
-        self._client = httpx.AsyncClient(base_url=base_url, timeout=15.0, transport=transport)
-        self._last_request_ts = 0.0
-        # ONE global sequential limiter: every request (market bulk, order
-        # book, time) passes through this lock, guaranteeing requests are
-        # sequential and >= min_request_interval_s apart, across ALL loops.
-        self._req_lock = asyncio.Lock()
+        self._http = ResilientHttpClient(
+            settings, "lbank",
+            httpx.AsyncClient(base_url=base_url, timeout=15.0,
+                              transport=transport),
+            min_interval_s=settings.min_request_interval_s,
+            clock=clock, sleep=sleep, wall_clock_ms=wall_clock_ms, rng=rng,
+        )
+
+    @property
+    def policy(self):
+        return self._http.policy
+
+    @property
+    def last_request_ts_ms(self) -> Optional[int]:
+        return self._http.last_request_ts_ms
+
+    @property
+    def last_recv_ts_ms(self) -> Optional[int]:
+        return self._http.last_recv_ts_ms
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        await self._http.aclose()
 
-    async def _pace(self) -> None:
-        """Sequential pacing: >= settings.min_request_interval_s between requests."""
-        now = asyncio.get_running_loop().time()
-        wait = self.settings.min_request_interval_s - (now - self._last_request_ts)
-        if wait > 0:
-            await asyncio.sleep(wait)
-        self._last_request_ts = asyncio.get_running_loop().time()
-
-    async def _get(
-        self, path: str, params: dict[str, Any]
-    ) -> httpx.Response:
-        async with self._req_lock:
-            await self._pace()
-            return await self._client.get(path, params=params)
+    async def _get(self, path: str, params: dict[str, Any]) -> httpx.Response:
+        return await self._http.get(path, params=params)
 
     async def get_instrument(self, product_group: str = LBANK_PRODUCT_GROUP) -> list[dict]:
         resp = await self._get("/cfd/openApi/v1/pub/instrument",
                                {"productGroup": product_group})
         resp.raise_for_status()
-        data = resp.json().get("data") or []
-        return [d for d in data if isinstance(d, dict)]
+        return _data_list(_check_envelope(resp.json(), "instrument"), "instrument")
 
     async def get_market_data(
         self, product_group: str = LBANK_PRODUCT_GROUP
@@ -172,38 +233,37 @@ class LBankClient:
         resp = await self._get("/cfd/openApi/v1/pub/marketData",
                                {"productGroup": product_group})
         resp.raise_for_status()
-        data = resp.json().get("data") or []
-        return [d for d in data if isinstance(d, dict)]
+        return _data_list(_check_envelope(resp.json(), "marketData"), "marketData")
 
     async def get_orderbook(self, symbol: str, depth: int) -> dict:
         resp = await self._get("/cfd/openApi/v1/pub/marketOrder",
                                {"symbol": symbol, "depth": depth})
         resp.raise_for_status()
-        body = resp.json()
-        if isinstance(body, dict) and body.get("error_code") not in (0, None):
-            raise RuntimeError(f"LBank orderbook error {body.get('error_code')}: "
-                               f"{body.get('msg')}")
-        return body
+        return _check_envelope(resp.json(), "marketOrder")
 
     async def get_time(self) -> dict:
         resp = await self._get("/cfd/openApi/v1/pub/getTime", {})
         resp.raise_for_status()
-        return resp.json()
+        return _check_envelope(resp.json(), "getTime")
 
     # --- convenience typed wrappers ---
     async def fetch_symbols(self) -> list[SymbolInfo]:
         return [parse_instrument(d) for d in await self.get_instrument()]
 
-    async def fetch_market_snapshots(self, ts_ms: int) -> list[MarketSnapshot]:
-        return [parse_market(d, ts_ms) for d in await self.get_market_data()]
+    async def fetch_market_snapshots(
+            self, ts_ms: Optional[int] = None) -> list[MarketSnapshot]:
+        rows = await self.get_market_data()
+        recv = self.last_recv_ts_ms
+        return [parse_market(d, ts_ms if ts_ms is not None else (recv or 0),
+                             request_ts_ms=self.last_request_ts_ms,
+                             recv_ts_ms=recv)
+                for d in rows]
 
-    async def fetch_orderbook(self, symbol: str, depth: int, ts_ms: int) -> OrderBookSnapshot:
-        return parse_orderbook(symbol, await self.get_orderbook(symbol, depth), depth, ts_ms)
-
-
-def jitter_backoff(
-    attempt: int, base_s: float, max_s: float, jitter_frac: float, rng: random.Random
-) -> float:
-    """Exponential backoff with multiplicative jitter. attempt starts at 0."""
-    raw = min(max_s, base_s * (2 ** attempt))
-    return raw * (1.0 - jitter_frac + 2 * jitter_frac * rng.random())
+    async def fetch_orderbook(self, symbol: str, depth: int,
+                              ts_ms: Optional[int] = None) -> OrderBookSnapshot:
+        body = await self.get_orderbook(symbol, depth)
+        recv = self.last_recv_ts_ms
+        return parse_orderbook(
+            symbol, body, depth,
+            ts_ms if ts_ms is not None else (recv or 0),
+            request_ts_ms=self.last_request_ts_ms, recv_ts_ms=recv)

@@ -136,8 +136,10 @@ def test_report_flags_invalid_books_and_pauses(tmp_path):
     storage.save_market([snap("X", 0)])
     storage.save_orderbook(book("X", 1_000))
     storage.conn.execute(
-        "INSERT INTO lbank_orderbook VALUES (2000,'X',10,NULL,NULL,NULL,"
-        "NULL,'{}',0)")  # simulate a legacy invalid row
+        "INSERT INTO lbank_orderbook "
+        "(ts, symbol, depth, best_bid, best_ask, mid, imbalance, payload, "
+        " is_valid) VALUES (2000,'X',10,NULL,NULL,NULL,NULL,'{}',0)"
+    )  # simulate a legacy invalid row
     storage.conn.commit()
     storage.save_quality("lbank.orderbook", "empty_payload", 1, detail="X")
     storage.save_health("lbank.orderbook", "paused", "5 consecutive")

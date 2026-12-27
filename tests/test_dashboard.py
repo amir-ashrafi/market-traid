@@ -46,7 +46,9 @@ def db(tmp_path):
     s.save_orderbook(book("BTCUSDT", 60_000))
     # legacy invalid row, NEWER than the valid one -> must be ignored
     s.conn.execute(
-        "INSERT INTO lbank_orderbook VALUES "
+        "INSERT INTO lbank_orderbook "
+        "(ts, symbol, depth, best_bid, best_ask, mid, imbalance, payload, "
+        " is_valid) VALUES "
         "(70000,'BTCUSDT',10,NULL,NULL,NULL,NULL,'{\"bids\": [], \"asks\": []}',0)")
     s.conn.commit()
     s.save_health("lbank.cycle", "ok", "heartbeat", ts=1_000)

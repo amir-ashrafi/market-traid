@@ -46,9 +46,36 @@ cadence (~33s effective). The collector now runs two independent loops:
 - **Order-book validity**: empty or crossed books are NEVER stored; empty
   books are counted (`empty_payload`) and after 5 consecutive the book loop
   pauses (`BOOK_PAUSE_S`, 5 min) and the pause is flagged in `report.py`.
+  Network/HTTP errors and duplicates do NOT count toward that pause.
   Legacy rows from the first live run (5823 NULL-best_bid rows caused by an
   invented fixture) are kept but flagged `is_valid=0` and excluded from all
-  analysis.
+  analysis (read them only via the raw table; default reads use the
+  `lbank_orderbook_valid` VIEW).
+
+## Collector stabilization (S2.0)
+
+- **Shared resilience** (`data/resilience.py`), wired into the LBank client
+  and both external adapters: sequential rate limiting (default 1 req/s),
+  exponential backoff with jitter + `Retry-After` on 403/429/5xx and
+  transport errors (`HTTP_MAX_RETRIES`, default 3), and a circuit breaker
+  that pauses 5 min after 3 consecutive 403s, fails fast while open, then
+  admits one half-open probe. External polling in `--loop` is still S2.1;
+  the external layer remains disabled by default and not live-verified.
+- **Timestamps**: new market/book rows store `request_ts`, `recv_ts` and
+  `ts_quality='recv'`; `ts` is the receive time, so features cannot look
+  ahead. Legacy rows are kept, marked `ts_quality='request_start'` with
+  `recv_ts=NULL` (lag them conservatively in backtests);
+  `lbank_market_recv` exposes recv-stamped rows only.
+- **Error envelopes**: LBank `error_code`/`success` failures and empty
+  instrument/market payloads raise instead of becoming empty "ok" cycles.
+- **Incremental quality checks**: per-cycle gap bookkeeping is O(new rows)
+  via in-memory last-seen state (seeded once per symbol); full-history gap
+  analysis stays in `report.py`. Cycle writes commit in one transaction.
+- **SQLite**: WAL + `synchronous=NORMAL` + `busy_timeout`, indexes on
+  `(symbol, ts)`, `ts`, and a partial valid-book index.
+- **.env**: inline comments are stripped (quoted values keep `#`), and
+  invalid values/ranges fail loudly at startup instead of silently
+  falling back.
 
 ## Order-book resolution limit (read before using pump/dump signals)
 

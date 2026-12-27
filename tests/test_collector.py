@@ -47,6 +47,8 @@ class FakeBybit(BybitSource):
 
         super().__init__(settings, transport=httpx.MockTransport(handler))
         self.rate_limit_s = 0.0
+        self._http.limiter.min_interval_s = 0.0
+        self._http.max_retries = 0  # fail fast in offline tests
 
 
 def build_collector(tmp_path, bybit: Optional[FakeBybit] = None,
