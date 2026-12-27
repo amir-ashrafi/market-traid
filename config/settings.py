@@ -127,6 +127,29 @@ class Settings:
     http_max_retries: int = field(
         default_factory=lambda: _env_int("HTTP_MAX_RETRIES", 3)
     )
+    # Per-request bounds: a hung/stale connection must fail in seconds,
+    # never stall a collector cycle for minutes. http_timeout_s bounds
+    # read/write/pool phases and (plus connect) the whole attempt.
+    http_timeout_s: float = field(
+        default_factory=lambda: _env_float("HTTP_TIMEOUT_S", 10.0)
+    )
+    http_connect_timeout_s: float = field(
+        default_factory=lambda: _env_float("HTTP_CONNECT_TIMEOUT_S", 5.0)
+    )
+    # Self-healing for stale keep-alive pools (observed live: every
+    # request ReadTimeouts for minutes while the endpoint is healthy;
+    # a process restart fixed it instantly). After this many consecutive
+    # transport failures the HTTP client/pool is recreated in-process.
+    # 0 disables recycling.
+    http_client_recycle_after_failures: int = field(
+        default_factory=lambda: _env_int(
+            "HTTP_CLIENT_RECYCLE_AFTER_FAILURES", 3)
+    )
+    # Idle pooled connections older than this are dropped, so a silently
+    # dead proxy/server keep-alive is not reused indefinitely.
+    http_keepalive_expiry_s: float = field(
+        default_factory=lambda: _env_float("HTTP_KEEPALIVE_EXPIRY_S", 30.0)
+    )
 
     # --- external reference layer (Bybit primary, Binance secondary) ---
     external_enable: bool = field(default_factory=lambda: _env_bool("EXTERNAL_ENABLE", False))
@@ -416,6 +439,14 @@ class Settings:
               "CIRCUIT_BREAKER_PAUSE_S must be >= 0")
         check(0 <= self.http_max_retries <= 10,
               "HTTP_MAX_RETRIES must be in [0, 10]")
+        check(0 < self.http_timeout_s <= 120,
+              "HTTP_TIMEOUT_S must be in (0, 120]")
+        check(0 < self.http_connect_timeout_s <= 60,
+              "HTTP_CONNECT_TIMEOUT_S must be in (0, 60]")
+        check(0 <= self.http_client_recycle_after_failures <= 100,
+              "HTTP_CLIENT_RECYCLE_AFTER_FAILURES must be in [0, 100]")
+        check(0 < self.http_keepalive_expiry_s <= 3600,
+              "HTTP_KEEPALIVE_EXPIRY_S must be in (0, 3600]")
         check(self.external_staleness_s > 0, "EXTERNAL_STALENESS_S must be > 0")
         check(self.external_poll_interval_s > 0,
               "EXTERNAL_POLL_INTERVAL_S must be > 0")

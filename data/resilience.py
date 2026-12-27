@@ -15,10 +15,21 @@ adapters, so the documented behaviour is the behaviour that actually runs:
 
 Clock and sleep are injectable so offline tests can drive the policy
 deterministically with mock transports. No live calls happen here.
+
+Stale-connection self-healing: live incidents showed the process alive
+but every request ReadTimeout-ing for 9-13 minutes while the endpoint
+answered a fresh client in <1s (stale proxy/server keep-alive pool);
+only a restart fixed it. So after
+``settings.http_client_recycle_after_failures`` consecutive transport
+failures the underlying httpx client (and its pool) is recreated
+in-process, idle keep-alives expire quickly, and every attempt has a
+hard deadline. The sequential lock is held per attempt only — never
+across a backoff sleep — so one loop's retries cannot stall the other.
 """
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import time
 from datetime import datetime, timezone
@@ -34,6 +45,32 @@ RETRYABLE_HTTP = frozenset({403, 429, 500, 502, 503, 504})
 ClockFn = Callable[[], float]          # monotonic seconds
 SleepFn = Callable[[float], Awaitable[None]]
 WallClockMsFn = Callable[[], int]      # epoch milliseconds
+ClientFactory = Callable[[], httpx.AsyncClient]
+
+log = logging.getLogger(__name__)
+
+
+def make_http_client(settings: Settings, base_url: str,
+                     transport: Optional[httpx.AsyncBaseTransport] = None,
+                     ) -> httpx.AsyncClient:
+    """The one way production clients are built: bounded per-phase
+    timeouts and a tiny pool (requests are sequential by design) whose
+    idle keep-alives expire instead of going silently stale."""
+    return httpx.AsyncClient(
+        base_url=base_url,
+        transport=transport,
+        timeout=httpx.Timeout(
+            connect=settings.http_connect_timeout_s,
+            read=settings.http_timeout_s,
+            write=settings.http_timeout_s,
+            pool=settings.http_connect_timeout_s,
+        ),
+        limits=httpx.Limits(
+            max_connections=2,
+            max_keepalive_connections=1,
+            keepalive_expiry=settings.http_keepalive_expiry_s,
+        ),
+    )
 
 
 def _wall_now_ms() -> int:
@@ -205,11 +242,19 @@ class RateLimiter:
 class ResilientHttpClient:
     """httpx wrapper: limiter + retry/backoff/Retry-After + circuit breaker.
 
-    Requests through one instance are fully sequential (a lock spans pacing,
-    the request, and any backoff sleep), which is what the conservative
-    1 req/s mandate requires. ``last_request_ts_ms`` / ``last_recv_ts_ms``
-    expose wall-clock timing of the most recent attempt so callers can stamp
-    data with receive time instead of request-start time (no look-ahead).
+    Requests through one instance are sequential while in flight (a lock
+    spans pacing and the request itself), which is what the conservative
+    1 req/s mandate requires; the lock is released during backoff sleeps
+    so a retrying market cycle cannot stall the book loop (or vice versa).
+    ``last_request_ts_ms`` / ``last_recv_ts_ms`` expose wall-clock timing
+    of the most recent attempt so callers can stamp data with receive
+    time instead of request-start time (no look-ahead).
+
+    ``client_factory`` enables stale-pool self-healing: after
+    ``settings.http_client_recycle_after_failures`` consecutive transport
+    failures the client is recreated (old pool closed) and the counter
+    resets; any HTTP response also resets it. Without a factory the
+    counter still tracks but nothing is recreated.
     """
 
     def __init__(self, settings: Settings, source: str,
@@ -218,10 +263,12 @@ class ResilientHttpClient:
                  clock: Optional[ClockFn] = None,
                  sleep: Optional[SleepFn] = None,
                  wall_clock_ms: Optional[WallClockMsFn] = None,
-                 rng=None) -> None:
+                 rng=None,
+                 client_factory: Optional[ClientFactory] = None) -> None:
         self.settings = settings
         self.source = source
         self._client = client
+        self._client_factory = client_factory
         self.policy = RetryPolicy(settings, source, rng=rng, clock=clock)
         self.limiter = RateLimiter(min_interval_s, clock=clock, sleep=sleep)
         self._sleep: SleepFn = sleep or asyncio.sleep
@@ -230,9 +277,29 @@ class ResilientHttpClient:
         self._lock = asyncio.Lock()
         self.last_request_ts_ms: Optional[int] = None
         self.last_recv_ts_ms: Optional[int] = None
+        self.consecutive_transport_failures = 0
+        self.client_recycles = 0
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    async def _recycle_client(self, reason: str) -> None:
+        """Swap in a fresh client/pool; caller holds the attempt lock, so
+        no request is in flight on the old client."""
+        if self._client_factory is None:
+            return
+        old = self._client
+        self._client = self._client_factory()
+        self.consecutive_transport_failures = 0
+        self.client_recycles += 1
+        log.warning(
+            "%s: recreated HTTP client after %s (recycle #%d); "
+            "stale connection pool discarded",
+            self.source, reason, self.client_recycles)
+        try:
+            await old.aclose()
+        except Exception:  # noqa: BLE001 - old pool is being discarded
+            pass
 
     async def get(self, path: str, params: Optional[dict] = None) -> httpx.Response:
         """GET with resilience. Returns the final response for non-retryable
@@ -240,41 +307,63 @@ class ResilientHttpClient:
         (callers raise_for_status). Raises CircuitOpenError without sending
         a request while the breaker is open, and re-raises transport errors
         after retries are exhausted."""
-        async with self._lock:
-            attempt = 0
-            while True:
+        attempt = 0
+        while True:
+            delay: Optional[float] = None
+            async with self._lock:
                 if not self.policy.try_acquire():
                     raise CircuitOpenError(
                         self.source, self.policy.seconds_remaining())
                 await self.limiter.acquire()
                 self.last_request_ts_ms = self._wall_ms()
                 try:
-                    resp = await self._client.get(path, params=params or {})
-                except httpx.TransportError:
+                    # Hard whole-attempt deadline on top of httpx's
+                    # per-phase timeouts: a trickling/stale connection
+                    # cannot block the cycle beyond connect+timeout.
+                    resp = await asyncio.wait_for(
+                        self._client.get(path, params=params or {}),
+                        timeout=(self.settings.http_connect_timeout_s
+                                 + self.settings.http_timeout_s))
+                except (httpx.TransportError, asyncio.TimeoutError) as exc:
                     self.last_recv_ts_ms = self._wall_ms()
+                    self.consecutive_transport_failures += 1
                     opened = self.policy.record_failure(None)
+                    threshold = (
+                        self.settings.http_client_recycle_after_failures)
+                    if threshold > 0 and (
+                            self.consecutive_transport_failures >= threshold):
+                        await self._recycle_client(
+                            f"{self.consecutive_transport_failures} "
+                            f"consecutive transport failures "
+                            f"({type(exc).__name__})")
                     if opened or attempt >= self.max_retries:
                         raise
-                    await self._sleep(self.policy.next_delay(attempt))
-                    attempt += 1
-                    continue
-                self.last_recv_ts_ms = self._wall_ms()
-                if resp.status_code < 400:
-                    self.policy.record_success()
-                    return resp
-                if not is_retryable_status(resp.status_code):
-                    # e.g. 400/404: not a resilience event; caller handles it.
-                    # A half-open probe that gets a definitive non-retryable
-                    # answer proves reachability, so close the breaker.
-                    self.policy.record_success()
-                    return resp
-                if resp.status_code == 403:
-                    opened = self.policy.record_403()
+                    delay = self.policy.next_delay(attempt)
                 else:
-                    opened = self.policy.record_failure(resp.status_code)
-                if opened or attempt >= self.max_retries:
-                    return resp
-                retry_after = parse_retry_after(resp.headers.get("Retry-After"))
-                await self._sleep(
-                    self.policy.next_delay(attempt, retry_after_s=retry_after))
-                attempt += 1
+                    self.last_recv_ts_ms = self._wall_ms()
+                    # Any HTTP response proves the connection works.
+                    self.consecutive_transport_failures = 0
+                    if resp.status_code < 400:
+                        self.policy.record_success()
+                        return resp
+                    if not is_retryable_status(resp.status_code):
+                        # e.g. 400/404: not a resilience event; caller
+                        # handles it. A half-open probe that gets a
+                        # definitive non-retryable answer proves
+                        # reachability, so close the breaker.
+                        self.policy.record_success()
+                        return resp
+                    if resp.status_code == 403:
+                        opened = self.policy.record_403()
+                    else:
+                        opened = self.policy.record_failure(resp.status_code)
+                    if opened or attempt >= self.max_retries:
+                        return resp
+                    retry_after = parse_retry_after(
+                        resp.headers.get("Retry-After"))
+                    delay = self.policy.next_delay(
+                        attempt, retry_after_s=retry_after)
+            # Backoff WITHOUT the lock: the other loop may use the client
+            # (and the limiter still paces starts) while this one waits.
+            await self._sleep(delay)
+            attempt += 1

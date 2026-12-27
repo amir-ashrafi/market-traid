@@ -23,6 +23,7 @@ from data.resilience import (  # noqa: F401  (re-exported for compatibility)
     ResilientHttpClient,
     RetryPolicy,
     is_retryable_status,
+    make_http_client,
 )
 
 EXTERNAL_LABEL = "external reference — NOT LBank data"
@@ -49,10 +50,11 @@ class ExternalSource(abc.ABC):
                    clock=None, sleep=None, rng=None) -> ResilientHttpClient:
         return ResilientHttpClient(
             self.settings, self.name,
-            httpx.AsyncClient(base_url=base_url, timeout=15.0,
-                              transport=transport),
+            make_http_client(self.settings, base_url, transport),
             min_interval_s=min_interval_s,
             clock=clock, sleep=sleep, rng=rng,
+            client_factory=lambda: make_http_client(
+                self.settings, base_url, transport),
         )
 
     @abc.abstractmethod

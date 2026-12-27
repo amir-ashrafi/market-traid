@@ -96,7 +96,14 @@ cadence (~33s effective). The collector now runs two independent loops:
   exponential backoff with jitter + `Retry-After` on 403/429/5xx and
   transport errors (`HTTP_MAX_RETRIES`, default 3), and a circuit breaker
   that pauses 5 min after 3 consecutive 403s, fails fast while open, then
-  admits one half-open probe.
+  admits one half-open probe. Stale-pool self-healing: bounded per-request
+  timeouts (`HTTP_TIMEOUT_S`/`HTTP_CONNECT_TIMEOUT_S`), idle keep-alives
+  expire (`HTTP_KEEPALIVE_EXPIRY_S`), and after
+  `HTTP_CLIENT_RECYCLE_AFTER_FAILURES` (default 3) consecutive transport
+  failures the HTTP client/pool is recreated in-process — live incidents
+  showed a stale pool ReadTimeout-ing for minutes while the endpoint was
+  healthy. Backoff sleeps release the sequential lock, so one loop's
+  retries cannot stall the other.
 - **Timestamps**: new market/book rows store `request_ts`, `recv_ts` and
   `ts_quality='recv'`; `ts` is the receive time, so features cannot look
   ahead. Legacy rows are kept, marked `ts_quality='request_start'` with

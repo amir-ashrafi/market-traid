@@ -22,6 +22,7 @@ from data.resilience import (  # noqa: F401  (re-exported for compatibility)
     CircuitOpenError,
     ResilientHttpClient,
     jitter_backoff,
+    make_http_client,
 )
 
 __all__ = [
@@ -197,10 +198,13 @@ class LBankClient:
         self.settings = settings
         self._http = ResilientHttpClient(
             settings, "lbank",
-            httpx.AsyncClient(base_url=base_url, timeout=15.0,
-                              transport=transport),
+            make_http_client(settings, base_url, transport),
             min_interval_s=settings.min_request_interval_s,
             clock=clock, sleep=sleep, wall_clock_ms=wall_clock_ms, rng=rng,
+            # Fresh pool on stale-connection recycling; an injected
+            # transport (tests) is reused, production gets a new pool.
+            client_factory=lambda: make_http_client(
+                settings, base_url, transport),
         )
 
     @property
