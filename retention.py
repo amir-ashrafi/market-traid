@@ -108,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
         try:
             conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
             print(json.dumps(continuity_report(conn, days=args.days),
                              indent=2, default=str))
         finally:
@@ -119,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
         conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
         try:
             conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
             plan = plan_retention(conn, policy)
         finally:
             conn.close()
@@ -130,6 +132,9 @@ def main(argv: list[str] | None = None) -> int:
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute("PRAGMA journal_mode=WAL")
+        # busy_timeout + the bounded lock retry in data.retention /
+        # data.sqlite_lock let aggregation coexist with the live
+        # collector writer instead of failing "database is locked".
         conn.execute("PRAGMA busy_timeout=5000")
         ensure_schema(conn)
         conn.commit()

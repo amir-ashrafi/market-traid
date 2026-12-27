@@ -31,6 +31,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
+from data.sqlite_lock import (DEFAULT_LOCK_MAX_WAIT_S, begin_immediate,
+                              commit_with_retry, retry_locked,
+                              rollback_quietly)
+
+
 MINUTE_MS = 60_000
 DAY_MS = 86_400_000
 
@@ -168,10 +173,20 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
 
 
-def ensure_schema(conn: sqlite3.Connection) -> None:
+def ensure_schema(conn: sqlite3.Connection,
+                  lock_max_wait_s: float = DEFAULT_LOCK_MAX_WAIT_S) -> None:
     """Create S4.1 tables/indexes if missing. Never call on a read-only
-    connection (report/dashboard paths must not migrate)."""
-    conn.executescript(SCHEMA)
+    connection (report/dashboard paths must not migrate). Retries on
+    lock contention: on a live DB the collector may hold the write
+    lock when aggregation starts."""
+    def _create() -> None:
+        try:
+            conn.executescript(SCHEMA)
+        except BaseException:
+            rollback_quietly(conn)
+            raise
+    retry_locked(_create, what="retention schema",
+                 max_wait_s=lock_max_wait_s)
 
 
 def _floor(ts: int, width: int) -> int:
@@ -296,13 +311,15 @@ def _prev_market_rows(conn: sqlite3.Connection, start_ms: int) -> dict:
 
 def _build_market_bars(conn: sqlite3.Connection, width: int, table: str,
                        start_ms: int, end_ms: int,
-                       policy: RetentionPolicy, built_ts: int) -> dict:
-    """Stream recv rows ordered by (symbol, recv_ts); O(symbols) memory
-    for open bars when rows are symbol-major... in practice one open bar
-    per symbol because buckets advance monotonically per symbol."""
+                       policy: RetentionPolicy,
+                       built_ts: int) -> tuple[dict, list[tuple]]:
+    """Stream recv rows ordered by (symbol, recv_ts) and return
+    (stats, bar rows). READ-ONLY: rows are written by the caller in a
+    separate short write transaction, so the scan never holds the WAL
+    write lock against the live collector."""
     if not _table_exists(conn, "lbank_market") or \
             "recv_ts" not in _columns(conn, "lbank_market"):
-        return {"bars": 0, "source_rows": 0}
+        return {"bars": 0, "source_rows": 0}, []
     prev = _prev_market_rows(conn, start_ms)
     open_bars: dict[str, _MarketBar] = {}
     pending: list[tuple] = []
@@ -312,9 +329,6 @@ def _build_market_bars(conn: sqlite3.Connection, width: int, table: str,
         nonlocal bars
         pending.append(bar.row(policy, built_ts))
         bars += 1
-        if len(pending) >= 5000:
-            _upsert_market_bars(conn, table, pending)
-            pending.clear()
 
     cur = conn.execute(
         "SELECT symbol, recv_ts, last_price, marked_price, volume_24h, "
@@ -336,9 +350,7 @@ def _build_market_bars(conn: sqlite3.Connection, width: int, table: str,
         prev[symbol] = (ts, vol, turn)
     for bar in open_bars.values():
         flush(bar)
-    if pending:
-        _upsert_market_bars(conn, table, pending)
-    return {"bars": bars, "source_rows": source}
+    return {"bars": bars, "source_rows": source}, pending
 
 
 def _preserve_complete(conn: sqlite3.Connection, table: str,
@@ -418,10 +430,12 @@ def _book_depths(payload: Optional[str]) -> tuple[float, float]:
 
 
 def _build_book_agg(conn: sqlite3.Connection, start_ms: int, end_ms: int,
-                    policy: RetentionPolicy, built_ts: int) -> dict:
+                    policy: RetentionPolicy,
+                    built_ts: int) -> tuple[dict, list[tuple]]:
+    """Read-only like _build_market_bars: returns (stats, agg rows)."""
     if not _table_exists(conn, "lbank_orderbook") or \
             "recv_ts" not in _columns(conn, "lbank_orderbook"):
-        return {"bars": 0, "source_rows": 0}
+        return {"bars": 0, "source_rows": 0}, []
     prev_ts: dict[str, int] = {}
     for symbol, ts in conn.execute(
             "SELECT symbol, MAX(recv_ts) FROM lbank_orderbook "
@@ -458,9 +472,6 @@ def _build_book_agg(conn: sqlite3.Connection, start_ms: int, end_ms: int,
             gap, agg.max_gap_ms, agg.first_recv_ts, agg.last_recv_ts,
             built_ts))
         bars += 1
-        if len(pending) >= 5000:
-            _upsert_book_agg(conn, pending)
-            pending.clear()
 
     cur = conn.execute(
         "SELECT symbol, recv_ts, best_bid, best_ask, mid, imbalance, "
@@ -506,9 +517,7 @@ def _build_book_agg(conn: sqlite3.Connection, start_ms: int, end_ms: int,
                     "imbalance": imbalance}
     for agg in open_aggs.values():
         flush(agg)
-    if pending:
-        _upsert_book_agg(conn, pending)
-    return {"bars": bars, "source_rows": source}
+    return {"bars": bars, "source_rows": source}, pending
 
 
 def _upsert_book_agg(conn: sqlite3.Connection,
@@ -522,10 +531,11 @@ def _upsert_book_agg(conn: sqlite3.Connection,
 
 
 def _build_ext_oi_agg(conn: sqlite3.Connection, start_ms: int, end_ms: int,
-                      built_ts: int) -> dict:
+                      built_ts: int) -> tuple[dict, list[tuple]]:
+    """Read-only like _build_market_bars: returns (stats, agg rows)."""
     if not _table_exists(conn, "ext_oi") or \
             "recv_ts" not in _columns(conn, "ext_oi"):
-        return {"bars": 0, "source_rows": 0}
+        return {"bars": 0, "source_rows": 0}, []
     rows = conn.execute(
         "SELECT exchange, symbol_ext, MAX(symbol_lbank), "
         "(recv_ts/60000)*60000 AS bucket, "
@@ -559,16 +569,25 @@ def _build_ext_oi_agg(conn: sqlite3.Connection, start_ms: int, end_ms: int,
                     oi_last, oi_value_mean, oi_value_last, int(n),
                     int(fresh or 0), int(stale or 0), first_ts, last_ts,
                     label, built_ts))
-    out = _preserve_complete(conn, "ext_oi_agg_1m", out, (0, 1, 3), 11)
+    return {"bars": len(out), "source_rows": source}, out
+
+
+def _upsert_ext_oi_agg(conn: sqlite3.Connection,
+                       rows: Sequence[tuple]) -> None:
+    rows = _preserve_complete(conn, "ext_oi_agg_1m", rows, (0, 1, 3), 11)
+    if not rows:
+        return
     conn.executemany(
         "INSERT OR REPLACE INTO ext_oi_agg_1m VALUES "
-        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", out)
-    return {"bars": len(out), "source_rows": source}
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
 
 
-def _record_coverage(conn: sqlite3.Connection, layer: str, width: int,
-                     start_ms: int, end_ms: int, built_ts: int) -> dict:
-    """Verify per-bucket aggregate sample counts against raw sources.
+def _coverage_records(conn: sqlite3.Connection, layer: str, width: int,
+                      start_ms: int, end_ms: int,
+                      built_ts: int) -> tuple[dict, list[tuple]]:
+    """Verify per-bucket aggregate sample counts against raw sources
+    (read-only; returns stats + records for the caller's short write
+    transaction).
 
     A bucket is verified only when aggregate samples == eligible raw
     rows AND there are no ineligible (legacy/invalid) raw rows in it.
@@ -585,7 +604,7 @@ def _record_coverage(conn: sqlite3.Connection, layer: str, width: int,
     }
     raw_table, agg_table, eligible = specs[layer]
     if not _table_exists(conn, raw_table):
-        return {"buckets": 0, "verified_buckets": 0}
+        return {"buckets": 0, "verified_buckets": 0}, []
     ts_col = "recv_ts" if "recv_ts" in _columns(conn, raw_table) else "ts"
     raw: dict[int, list[int]] = {}
     for bucket, n, ineligible, symbols in conn.execute(
@@ -627,23 +646,44 @@ def _record_coverage(conn: sqlite3.Connection, layer: str, width: int,
             "" if ok else
             f"source={source_rows} agg_samples={agg_samples} "
             f"ineligible={ineligible}"))
-    conn.executemany(
-        "INSERT OR REPLACE INTO aggregation_coverage VALUES "
-        "(?,?,?,?,?,?,?,?,?,?,?)", records)
-    return {"buckets": len(records), "verified_buckets": verified}
+    return ({"buckets": len(records), "verified_buckets": verified},
+            records)
+
+
+def _write_coverage_records(conn: sqlite3.Connection,
+                            records: Sequence[tuple]) -> None:
+    if records:
+        conn.executemany(
+            "INSERT OR REPLACE INTO aggregation_coverage VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?)", records)
 
 
 def build_aggregates(conn: sqlite3.Connection,
                      start_ms: Optional[int] = None,
                      end_ms: Optional[int] = None,
-                     policy: Optional[RetentionPolicy] = None) -> dict:
+                     policy: Optional[RetentionPolicy] = None,
+                     lock_max_wait_s: float = DEFAULT_LOCK_MAX_WAIT_S
+                     ) -> dict:
     """Build/refresh all aggregate layers for complete buckets in
     [start_ms, end_ms). Idempotent: re-running the same range replaces
     bars with identical values (built_ts aside) and never duplicates.
     Defaults: from the earliest raw recv row to the last complete
-    minute. Returns per-layer bars/source/coverage counts."""
+    minute. Returns per-layer bars/source/coverage counts.
+
+    Live-collector safety (the production "database is locked" bug):
+    aggregation runs as a separate process while the collector writes
+    every ~10s. Each 5-minute chunk is therefore split into phases —
+    (1) read/compute under a deferred read snapshot (WAL readers never
+    block the writer), (2) a SHORT BEGIN IMMEDIATE write transaction
+    upserting only the computed bars, (3) coverage computed read-only
+    against the just-written bars, (4) a short write transaction for
+    coverage records. The write lock is never held across a scan, and
+    lock acquisition/commit retry with bounded backoff, so collector
+    writes interleave between chunks instead of timing out. Upserts
+    are idempotent: a failure mid-range leaves earlier chunks valid
+    and a re-run completes the rest."""
     policy = policy or RetentionPolicy()
-    ensure_schema(conn)
+    ensure_schema(conn, lock_max_wait_s=lock_max_wait_s)
     now_ms = int(time.time() * 1000)
     if end_ms is None:
         end_ms = _floor(now_ms, MINUTE_MS)
@@ -663,26 +703,152 @@ def build_aggregates(conn: sqlite3.Connection,
     if end_ms <= start_ms:
         return {"start_ms": start_ms, "end_ms": end_ms, "layers": {}}
     built_ts = now_ms
-    layers: dict[str, dict] = {}
-    with conn:
-        layers["market_1m"] = _build_market_bars(
-            conn, MINUTE_MS, "market_bars_1m", start_ms, end_ms,
+
+    def compute_range(range_start: int, range_end: int):
+        """Read-only phase: stats + rows to upsert per layer."""
+        layers: dict[str, dict] = {}
+        writes: list[tuple[str, list[tuple]]] = []
+        layers["market_1m"], rows = _build_market_bars(
+            conn, MINUTE_MS, "market_bars_1m", range_start, range_end,
             policy, built_ts)
-        layers["market_5m"] = _build_market_bars(
+        writes.append(("market_bars_1m", rows))
+        layers["market_5m"], rows = _build_market_bars(
             conn, 5 * MINUTE_MS, "market_bars_5m",
-            _floor(start_ms, 5 * MINUTE_MS), end_ms, policy, built_ts)
-        layers["book_1m"] = _build_book_agg(
-            conn, start_ms, end_ms, policy, built_ts)
-        layers["ext_oi_1m"] = _build_ext_oi_agg(
-            conn, start_ms, end_ms, built_ts)
+            _floor(range_start, 5 * MINUTE_MS), range_end, policy, built_ts)
+        writes.append(("market_bars_5m", rows))
+        layers["book_1m"], rows = _build_book_agg(
+            conn, range_start, range_end, policy, built_ts)
+        writes.append(("book_agg_1m", rows))
+        layers["ext_oi_1m"], rows = _build_ext_oi_agg(
+            conn, range_start, range_end, built_ts)
+        writes.append(("ext_oi_agg_1m", rows))
+        return layers, writes
+
+    def write_bars(writes) -> None:
+        for table, rows in writes:
+            if table in ("market_bars_1m", "market_bars_5m"):
+                _upsert_market_bars(conn, table, rows)
+            elif table == "book_agg_1m":
+                _upsert_book_agg(conn, rows)
+            else:
+                _upsert_ext_oi_agg(conn, rows)
+
+    def coverage_for(range_start: int, range_end: int,
+                     layers: dict[str, dict]) -> list[tuple]:
+        """Read-only phase: coverage records for all layers."""
+        records: list[tuple] = []
         for layer, width in (("market_1m", MINUTE_MS),
                              ("market_5m", 5 * MINUTE_MS),
                              ("book_1m", MINUTE_MS),
                              ("ext_oi_1m", MINUTE_MS)):
-            cov_start = (_floor(start_ms, 5 * MINUTE_MS)
-                         if layer == "market_5m" else start_ms)
-            layers[layer].update(_record_coverage(
-                conn, layer, width, cov_start, end_ms, built_ts))
+            cov_start = (_floor(range_start, 5 * MINUTE_MS)
+                         if layer == "market_5m" else range_start)
+            stats, layer_records = _coverage_records(
+                conn, layer, width, cov_start, range_end, built_ts)
+            layers[layer].update(stats)
+            records.extend(layer_records)
+        return records
+
+    def short_write(what: str, fn) -> None:
+        """One short BEGIN IMMEDIATE transaction with lock retry. The
+        body must be idempotent upserts only (no scans)."""
+        def _run() -> None:
+            begin_immediate(conn, what=what, max_wait_s=lock_max_wait_s)
+            try:
+                fn()
+            except BaseException:
+                rollback_quietly(conn)
+                raise
+            try:
+                commit_with_retry(conn, what=what,
+                                  max_wait_s=lock_max_wait_s)
+            except BaseException:
+                rollback_quietly(conn)
+                raise
+        # begin/commit already retry; this outer retry covers a lock
+        # error surfacing from the upserts themselves (idempotent).
+        retry_locked(_run, what=what, max_wait_s=lock_max_wait_s)
+
+    if conn.in_transaction:
+        # Caller owns the transaction (e.g. tests joining an outer
+        # write): single pass, caller commits.
+        layers, writes = compute_range(start_ms, end_ms)
+        write_bars(writes)
+        _write_coverage_records(
+            conn, coverage_for(start_ms, end_ms, layers))
+        return {"start_ms": start_ms, "end_ms": end_ms, "layers": layers}
+
+    # Only 5-minute buckets that actually hold raw rows need a chunk;
+    # empty spans produce no bars and no coverage records, and
+    # skipping them keeps sparse/long ranges (e.g. apply_retention
+    # over 10 days) from degenerating into thousands of empty
+    # transactions. Legacy rows (recv_ts NULL) count too: their
+    # bucket must still get an unverified coverage record. The scan
+    # runs under one deferred read snapshot (never blocks the writer).
+    buckets: set[int] = set()
+    scan_start = _floor(start_ms, 5 * MINUTE_MS)
+    conn.execute("BEGIN")
+    try:
+        for table in ("lbank_market", "lbank_orderbook", "ext_oi"):
+            if not _table_exists(conn, table) or \
+                    "recv_ts" not in _columns(conn, table):
+                continue
+            for (bucket,) in conn.execute(
+                    f"SELECT DISTINCT (recv_ts/{5 * MINUTE_MS})"
+                    f"*{5 * MINUTE_MS} FROM {table} "
+                    "WHERE recv_ts>=? AND recv_ts<?",
+                    (scan_start, end_ms)):
+                buckets.add(int(bucket))
+            if "ts" in _columns(conn, table):
+                for (bucket,) in conn.execute(
+                        f"SELECT DISTINCT (ts/{5 * MINUTE_MS})"
+                        f"*{5 * MINUTE_MS} FROM {table} "
+                        "WHERE recv_ts IS NULL AND ts>=? AND ts<?",
+                        (scan_start, end_ms)):
+                    buckets.add(int(bucket))
+    finally:
+        rollback_quietly(conn)  # end read snapshot; nothing written
+
+    layers: dict[str, dict] = {}
+    ordered = sorted(buckets)
+    for index, bucket in enumerate(ordered):
+        chunk_start = max(bucket, start_ms)
+        chunk_end = min(bucket + 5 * MINUTE_MS, end_ms)
+        if chunk_end <= chunk_start:
+            continue
+        # Phase 1: read/compute under a deferred snapshot.
+        conn.execute("BEGIN")
+        try:
+            chunk_layers, writes = compute_range(chunk_start, chunk_end)
+        finally:
+            rollback_quietly(conn)
+        # Phase 2: short write transaction (bars only).
+        if any(rows for _table, rows in writes):
+            short_write(f"aggregate bars @{chunk_start}",
+                        lambda writes=writes: write_bars(writes))
+        # Phase 3+4: coverage read-only, then short write.
+        conn.execute("BEGIN")
+        try:
+            records = coverage_for(chunk_start, chunk_end, chunk_layers)
+        finally:
+            rollback_quietly(conn)
+        if records:
+            short_write(f"aggregate coverage @{chunk_start}",
+                        lambda records=records:
+                        _write_coverage_records(conn, records))
+        for layer, stats in chunk_layers.items():
+            total = layers.setdefault(layer, {})
+            for key, value in stats.items():
+                total[key] = total.get(key, 0) + value
+        if index + 1 < len(ordered) and sum(
+                stats.get("source_rows", 0)
+                for stats in chunk_layers.values()):
+            time.sleep(0.1)  # yield the writer slot to the collector
+    if not layers:
+        layers = {layer: {"bars": 0, "source_rows": 0, "buckets": 0,
+                          "verified_buckets": 0}
+                  for layer in ("market_1m", "market_5m", "book_1m",
+                                "ext_oi_1m")}
     return {"start_ms": start_ms, "end_ms": end_ms, "layers": layers}
 
 
@@ -697,13 +863,23 @@ def protect_event_window(conn: sqlite3.Connection, symbol: str,
     ensure_schema(conn)
     start = int(event_ts_ms - policy.event_pre_minutes * MINUTE_MS)
     end = int(event_ts_ms + policy.event_post_minutes * MINUTE_MS)
-    cur = conn.execute(
-        "INSERT OR IGNORE INTO protected_event_windows "
-        "(symbol, event_ts, start_ts, end_ts, source, source_id, reason, "
-        " created_ts) VALUES (?,?,?,?,?,?,?,?)",
-        (symbol, int(event_ts_ms), start, end, source, str(source_id),
-         reason, int(time.time() * 1000)))
-    return cur.rowcount > 0
+    row = (symbol, int(event_ts_ms), start, end, source, str(source_id),
+           reason, int(time.time() * 1000))
+    sql = ("INSERT OR IGNORE INTO protected_event_windows "
+           "(symbol, event_ts, start_ts, end_ts, source, source_id, "
+           "reason, created_ts) VALUES (?,?,?,?,?,?,?,?)")
+    if conn.in_transaction:
+        return conn.execute(sql, row).rowcount > 0
+    def _insert() -> bool:
+        begin_immediate(conn, what="protect event window")
+        try:
+            inserted = conn.execute(sql, row).rowcount > 0
+        except BaseException:
+            rollback_quietly(conn)
+            raise
+        commit_with_retry(conn, what="protect event window")
+        return inserted
+    return retry_locked(_insert, what="protect event window")
 
 
 def sync_signal_event_windows(conn: sqlite3.Connection,
@@ -729,14 +905,36 @@ def sync_signal_event_windows(conn: sqlite3.Connection,
             "FROM signals WHERE decision_ts IS NOT NULL").fetchall()
     finally:
         sig.close()
+    # Chunked short BEGIN IMMEDIATE transactions with lock retry: this
+    # runs against the live collector DB and must neither hold the
+    # write lock across the whole signal history nor die on contention.
+    now_ms = int(time.time() * 1000)
+    window_rows = [
+        (symbol, int(decision_ts),
+         int(decision_ts - policy.event_pre_minutes * MINUTE_MS),
+         int(decision_ts + policy.event_post_minutes * MINUTE_MS),
+         "shadow_signal", str(signal_id), f"{hypothesis}/{status}",
+         now_ms)
+        for signal_id, symbol, decision_ts, hypothesis, status in rows]
     added = 0
-    with conn:
-        for signal_id, symbol, decision_ts, hypothesis, status in rows:
-            if protect_event_window(
-                    conn, symbol, int(decision_ts), policy,
-                    source="shadow_signal", source_id=str(signal_id),
-                    reason=f"{hypothesis}/{status}"):
-                added += 1
+    for offset in range(0, len(window_rows), 500):
+        chunk = window_rows[offset:offset + 500]
+        def _insert_chunk(chunk=chunk) -> int:
+            begin_immediate(conn, what="sync event windows")
+            try:
+                before = conn.total_changes
+                conn.executemany(
+                    "INSERT OR IGNORE INTO protected_event_windows "
+                    "(symbol, event_ts, start_ts, end_ts, source, "
+                    "source_id, reason, created_ts) "
+                    "VALUES (?,?,?,?,?,?,?,?)", chunk)
+                inserted = conn.total_changes - before
+            except BaseException:
+                rollback_quietly(conn)
+                raise
+            commit_with_retry(conn, what="sync event windows")
+            return inserted
+        added += retry_locked(_insert_chunk, what="sync event windows")
     return {"signals": len(rows), "windows_added": added}
 
 
@@ -877,21 +1075,32 @@ def apply_retention(conn: sqlite3.Connection,
         plans[table] = plan
         total = 0
         if verified:
-            # Batch by bucket to keep transactions bounded.
+            # Batch by bucket: short BEGIN IMMEDIATE transactions with
+            # lock retry, so pruning coexists with the live collector.
             for bucket in sorted(verified):
-                with conn:
-                    cur = conn.execute(
-                        f"DELETE FROM {table} WHERE ts_quality='recv' "
-                        "AND recv_ts>=? AND recv_ts<? AND NOT EXISTS ("
-                        "  SELECT 1 FROM protected_event_windows w "
-                        f"  WHERE w.symbol={table}.symbol "
-                        f"  AND {table}.recv_ts>=w.start_ts "
-                        f"  AND {table}.recv_ts<w.end_ts)",
-                        (bucket, bucket + MINUTE_MS))
-                    total += cur.rowcount
+                def _delete_bucket(bucket=bucket, table=table) -> int:
+                    begin_immediate(conn, what=f"prune {table}")
+                    try:
+                        cur = conn.execute(
+                            f"DELETE FROM {table} WHERE ts_quality='recv' "
+                            "AND recv_ts>=? AND recv_ts<? AND NOT EXISTS ("
+                            "  SELECT 1 FROM protected_event_windows w "
+                            f"  WHERE w.symbol={table}.symbol "
+                            f"  AND {table}.recv_ts>=w.start_ts "
+                            f"  AND {table}.recv_ts<w.end_ts)",
+                            (bucket, bucket + MINUTE_MS))
+                        deleted_rows = cur.rowcount
+                    except BaseException:
+                        rollback_quietly(conn)
+                        raise
+                    commit_with_retry(conn, what=f"prune {table}")
+                    return deleted_rows
+                total += retry_locked(_delete_bucket,
+                                      what=f"prune {table}")
         deleted[table] = total
     if vacuum:
-        conn.execute("VACUUM")
+        retry_locked(lambda: conn.execute("VACUUM"),
+                     what="retention vacuum")
     result = {
         "mode": "apply", "now_ms": now_ms, "cutoff_ts": cutoff,
         "raw_keep_days": policy.raw_keep_days,
@@ -906,16 +1115,24 @@ def apply_retention(conn: sqlite3.Connection,
                     "run VACUUM manually during downtime to shrink.")),
     }
     run_id = uuid.uuid4().hex
-    with conn:
-        conn.execute(
-            "INSERT INTO retention_runs VALUES (?,?,?,?,?,?)",
+    def _record_run() -> None:
+        begin_immediate(conn, what="retention run record")
+        try:
+            conn.execute(
+                "INSERT INTO retention_runs VALUES (?,?,?,?,?,?)",
             (run_id, now_ms, "apply", cutoff,
              json.dumps({"raw_keep_days": policy.raw_keep_days,
                          "event_pre_minutes": policy.event_pre_minutes,
                          "event_post_minutes": policy.event_post_minutes,
                          "vacuum": vacuum}, sort_keys=True),
-             json.dumps({"deleted": deleted,
-                         "plans": plans}, sort_keys=True, default=str)))
+                 json.dumps({"deleted": deleted,
+                             "plans": plans}, sort_keys=True,
+                            default=str)))
+        except BaseException:
+            rollback_quietly(conn)
+            raise
+        commit_with_retry(conn, what="retention run record")
+    retry_locked(_record_run, what="retention run record")
     result["run_id"] = run_id
     return result
 

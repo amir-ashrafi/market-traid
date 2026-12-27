@@ -95,6 +95,42 @@ def test_aggregate_idempotent_and_5m():
     storage.close()
 
 
+def test_aggregate_chunks_with_begin_immediate():
+    """Regression: against the live collector, a deferred
+    read-then-write transaction failed with 'database is locked'
+    (WAL snapshot cannot upgrade once the collector commits).
+    build_aggregates must read/compute outside the write lock and
+    write each chunk in short BEGIN IMMEDIATE transactions (bars,
+    then coverage), committing between them."""
+    storage = Storage(":memory:")
+    rows = [snap("X", T0 + i * 10_000, last=100 + i, vol=1000 + i * 10,
+                 turn=100_000 + i * 1000) for i in range(66)]  # 11 min
+    storage.save_market(rows)
+    storage.conn.commit()
+    statements: list[str] = []
+    storage.conn.set_trace_callback(statements.append)
+    try:
+        result = build_aggregates(storage.conn, T0, T0 + 11 * MINUTE_MS,
+                                  RetentionPolicy())
+    finally:
+        storage.conn.set_trace_callback(None)
+    begins = [s for s in statements
+              if s.strip().upper().startswith("BEGIN IMMEDIATE")]
+    # 3 chunks (5m + 5m + 1m) x 2 short write txns (bars + coverage);
+    # the scans themselves run under deferred read snapshots.
+    assert len(begins) == 6
+    assert result["layers"]["market_1m"]["bars"] == 11
+    assert result["layers"]["market_1m"]["source_rows"] == 66
+    assert result["layers"]["market_1m"]["verified_buckets"] == 11
+    assert result["layers"]["market_5m"]["bars"] == 3
+    assert storage.conn.execute(
+        "SELECT COUNT(*) FROM market_bars_1m").fetchone()[0] == 11
+    assert storage.conn.execute(
+        "SELECT sample_count FROM market_bars_5m "
+        "WHERE bar_start_ts=?", (T0 + 10 * MINUTE_MS,)).fetchone()[0] == 6
+    storage.close()
+
+
 def test_book_and_ext_oi_aggregates():
     storage = Storage(":memory:")
     storage.save_orderbook(book("X", T0, bid=99, ask=101, bid_vol=10,

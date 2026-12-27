@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Iterable, Iterator, Optional, Sequence
 
 from data.categories import classify
+from data.sqlite_lock import (DEFAULT_LOCK_MAX_WAIT_S, begin_immediate,
+                              commit_with_retry,
+                              retry_locked, rollback_quietly)
 from data.external.mapping import normalize_symbol
 from data.models import (
     ExtFundingPoint, ExtOIPoint, MappingRecord, MarketSnapshot,
@@ -21,6 +24,7 @@ from data.models import (
 )
 
 EXTERNAL_LABEL = "external reference — NOT LBank data"
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lbank_symbols (
@@ -90,13 +94,19 @@ CREATE TABLE IF NOT EXISTS collector_health (
 
 
 class Storage:
-    def __init__(self, path: Path | str, read_only: bool = False) -> None:
+    def __init__(self, path: Path | str, read_only: bool = False,
+                 lock_max_wait_s: float = DEFAULT_LOCK_MAX_WAIT_S) -> None:
         """read_only=True (report.py, S2.1): opens the DB via a mode=ro URI
         + PRAGMA query_only, creates nothing, runs NO schema/migrations,
         and every write path raises. The file must already exist."""
         self.path = Path(path)
         self.read_only = read_only
+        # Bounded wait/retry budget when another process (retention
+        # aggregation) holds the WAL write lock. Writes must survive
+        # transient contention instead of killing the collector loop.
+        self.lock_max_wait_s = lock_max_wait_s
         self._txn_depth = 0
+        self._pending_funding_cache: list[tuple] = []
         self._funding_cache: dict[str, Optional[tuple[int, Optional[float],
                                                      Optional[float]]]] = {}
         if read_only:
@@ -114,18 +124,29 @@ class Storage:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=5000")
-        self.conn.executescript(SCHEMA)
-        self._migrate_orderbook_is_valid()
-        self._migrate_symbols_need_suspend()
-        self._migrate_symbol_history()
-        self._migrate_timestamp_columns()
-        self._migrate_external_metadata()
-        self._create_s2_indexes_and_views()
-        # S4.1 aggregate/retention tables (created empty; building
-        # aggregates and pruning stay explicit via retention.py).
-        from data.retention import ensure_schema as _ensure_retention
-        _ensure_retention(self.conn)
-        self.conn.commit()
+        # Schema setup/migrations write; on a collector restart they can
+        # collide with a running aggregation. All steps are idempotent,
+        # so retry the whole setup on lock contention (rollback first)
+        # instead of dying before the loops even start.
+        def _setup_schema() -> None:
+            try:
+                self.conn.executescript(SCHEMA)
+                self._migrate_orderbook_is_valid()
+                self._migrate_symbols_need_suspend()
+                self._migrate_symbol_history()
+                self._migrate_timestamp_columns()
+                self._migrate_external_metadata()
+                self._create_s2_indexes_and_views()
+                # S4.1 aggregate/retention tables (created empty; building
+                # aggregates and pruning stay explicit via retention.py).
+                from data.retention import ensure_schema as _ensure_retention
+                _ensure_retention(self.conn)
+                self.conn.commit()
+            except BaseException:
+                rollback_quietly(self.conn)
+                raise
+        retry_locked(_setup_schema, what="storage schema setup",
+                     max_wait_s=self.lock_max_wait_s)
         # Latest stored funding row per symbol: change-only inserts + 1/h
         # heartbeat. Loaded lazily from the DB (works after a restart);
         # the cache dict itself is initialized at the top of __init__.
@@ -318,17 +339,34 @@ class Storage:
                 self._txn_depth -= 1
             return
         if not self.conn.in_transaction:
-            self.conn.execute("BEGIN")
+            # BEGIN IMMEDIATE: take the write lock BEFORE any read in
+            # the body. A deferred transaction that reads first cannot
+            # upgrade its WAL snapshot once aggregation commits, and
+            # fails with "database is locked" despite busy_timeout.
+            # Bounded retry rides out the other writer's short chunk.
+            begin_immediate(self.conn, what="storage write",
+                            max_wait_s=self.lock_max_wait_s)
         # else: a raw conn.execute() already opened a transaction; join it
         # and commit everything together at the outermost exit
         self._txn_depth = 1
         try:
             yield
         except BaseException:
-            self.conn.rollback()
+            rollback_quietly(self.conn)
+            self._pending_funding_cache.clear()
             raise
         else:
-            self.conn.commit()
+            try:
+                commit_with_retry(self.conn, what="storage write",
+                                  max_wait_s=self.lock_max_wait_s)
+            except BaseException:
+                rollback_quietly(self.conn)
+                self._pending_funding_cache.clear()
+                raise
+            for symbol, ts_ms, rate, next_fee in \
+                    self._pending_funding_cache:
+                self._funding_cache[symbol] = (ts_ms, rate, next_fee)
+            self._pending_funding_cache.clear()
         finally:
             self._txn_depth = 0
 
@@ -559,6 +597,7 @@ class Storage:
                  s.last_time_s, s.instrument_status,
                  s.request_ts_ms, s.recv_ts_ms, s.ts_quality) for s in snaps]
         fund_rows = []
+        funding_cache_updates: list[tuple] = []
         for s in snaps:
             if s.funding_rate is None:
                 continue
@@ -569,8 +608,12 @@ class Storage:
             if changed or heartbeat:
                 fund_rows.append((s.ts_ms, s.symbol, s.funding_rate,
                                   s.next_fee_time_ms, s.fee_interval_s))
-                self._funding_cache[s.symbol] = (
-                    s.ts_ms, s.funding_rate, s.next_fee_time_ms)
+                # Cache is updated only after the write commits: if the
+                # insert ultimately fails (lock budget exhausted), the
+                # funding row must be retried next cycle, not forgotten.
+                funding_cache_updates.append(
+                    (s.symbol, s.ts_ms, s.funding_rate,
+                     s.next_fee_time_ms))
         with self._write_txn():
             before = self.conn.total_changes
             self.conn.executemany(
@@ -585,6 +628,13 @@ class Storage:
             self.conn.executemany(
                 "INSERT OR IGNORE INTO lbank_funding VALUES (?,?,?,?,?)", fund_rows)
             funding_end = self.conn.total_changes
+        # Applied by _write_txn only after the outermost commit.
+        self._pending_funding_cache.extend(funding_cache_updates)
+        if self._txn_depth == 0:
+            for symbol, ts_ms, rate, next_fee in \
+                    self._pending_funding_cache:
+                self._funding_cache[symbol] = (ts_ms, rate, next_fee)
+            self._pending_funding_cache.clear()
         inserted = market_end - before
         duplicates = len(rows) - inserted
         return inserted, duplicates

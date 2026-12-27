@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from data.sqlite_lock import (commit_with_retry, retry_locked,
+                              rollback_quietly)
 from strategy.models import (RiskDecision, ShadowPosition, SignalCandidate,
                              SignalOutcome)
 
@@ -198,9 +200,20 @@ class SignalsStore:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=5000")
-        self.conn.executescript(SCHEMA)
-        _migrate_paper_schema(self.conn)
-        self.conn.commit()
+        # Idempotent schema setup with lock retry: a collector restart
+        # must not die if another process briefly holds the write lock.
+        def _setup() -> None:
+            try:
+                self.conn.executescript(SCHEMA)
+                _migrate_paper_schema(self.conn)
+                self.conn.commit()
+            except BaseException:
+                rollback_quietly(self.conn)
+                raise
+        retry_locked(_setup, what="signals store schema")
+
+    def _commit(self) -> None:
+        commit_with_retry(self.conn, what="signals store")
 
     def close(self) -> None:
         self.conn.close()
@@ -212,7 +225,7 @@ class SignalsStore:
             (run_id, started_ts_ms or int(time.time() * 1000), mode,
              json.dumps(config, sort_keys=True),
              "shadow signal-only; edge unproven; probability uncalibrated"))
-        self.conn.commit()
+        self._commit()
 
     def save_signal(self, c: SignalCandidate) -> None:
         self.conn.execute(
@@ -225,12 +238,12 @@ class SignalsStore:
              c.expected_move_pct, json.dumps(list(c.reason_codes)),
              json.dumps(c.features.as_dict() if c.features else {},
                         sort_keys=True)))
-        self.conn.commit()
+        self._commit()
 
     def update_signal_status(self, signal_id: str, status: str) -> None:
         self.conn.execute("UPDATE signals SET status=? WHERE signal_id=?",
                           (status, signal_id))
-        self.conn.commit()
+        self._commit()
 
     def save_risk_decision(self, d: RiskDecision) -> None:
         self.conn.execute(
@@ -240,7 +253,7 @@ class SignalsStore:
             (d.signal_id, d.decision_ts_ms, d.verdict,
              json.dumps(list(d.reason_codes)), d.qty, d.notional_usd,
              d.leverage, d.risk_usd))
-        self.conn.commit()
+        self._commit()
 
     def save_position(self, p: ShadowPosition) -> None:
         self.conn.execute(
@@ -251,7 +264,7 @@ class SignalsStore:
              p.stop_loss, p.take_profit, p.qty, p.notional_usd, p.leverage,
              p.status, p.exit_ts_ms, p.exit_price, p.exit_reason,
              p.gross_pnl, p.fees_usd, p.funding_usd, p.net_pnl))
-        self.conn.commit()
+        self._commit()
 
     def save_outcome(self, o: SignalOutcome, p: ShadowPosition) -> None:
         with self.conn:
@@ -288,7 +301,7 @@ class SignalsStore:
              json.dumps(config, sort_keys=True, default=str),
              json.dumps(metrics, sort_keys=True, default=str),
              json.dumps(quality, sort_keys=True, default=str), note))
-        self.conn.commit()
+        self._commit()
 
     def save_calibration(self, model_id: str, run_id: str, method: str,
                          train_start_ts: Optional[int],
@@ -327,7 +340,7 @@ class SignalsStore:
              json.dumps(artifact.get("metrics", {}),
                         sort_keys=True, default=str),
              json.dumps(metadata, sort_keys=True, default=str)))
-        self.conn.commit()
+        self._commit()
         return str(artifact["model_id"])
 
     def latest_ml_model(self) -> Optional[dict]:
@@ -350,7 +363,7 @@ class SignalsStore:
             "(?,?,?,?,?)",
             (model_id, signal_id, int(ts_ms), float(probability),
              float(rule_score)))
-        self.conn.commit()
+        self._commit()
 
     def ml_summary(self) -> dict:
         q = self.conn.execute
@@ -385,7 +398,7 @@ class SignalsStore:
             "detail_json) VALUES (?,?,?,?)",
             (int(entry.get("ts_ms") or 0), str(entry.get("action")),
              str(entry.get("adapter")), json.dumps(entry)))
-        self.conn.commit()
+        self._commit()
 
     def execution_audit_summary(self) -> dict:
         q = self.conn.execute

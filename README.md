@@ -302,6 +302,16 @@ hundred GB over 6 months if kept raw. S4.1 keeps the series
   `retention.py coverage` (per-layer rows, per-day bucket coverage,
   worst per-symbol missing bars, storage by table); dashboard
   data-quality page and `report.py` show the same read-only.
+- **Concurrency with the live collector**: aggregation is safe to run
+  while the collector writes every ~10s. Each 5-minute chunk is
+  read/computed under a WAL read snapshot (never blocks the writer),
+  then written in short `BEGIN IMMEDIATE` transactions (bars, then
+  coverage) with bounded lock retry/backoff (`data/sqlite_lock.py`);
+  the collector's own writes likewise take the write lock up front
+  and retry, and health/quality bookkeeping failures never kill a
+  loop. (A deferred read-then-write transaction cannot upgrade its
+  WAL snapshot once the other writer commits — that was the
+  production "database is locked" failure.)
 - **Backtest compatibility**: aggregates are analysis/ML features,
   **not ticks**. The S4 backtest still replays raw recv-stamped rows
   and warns when a requested range only has aggregates (raw pruned),

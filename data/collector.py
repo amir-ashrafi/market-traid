@@ -43,6 +43,7 @@ from data.lbank_client import LBankClient, parse_instrument, parse_market
 from data.models import (ExtFundingPoint, ExtOIPoint, ExtPriceQuote,
                          MappingRecord, MarketSnapshot, SymbolInfo)
 from data.quality import IncrementalGapTracker, expected_interval_s
+from data.sqlite_lock import is_lock_error
 from data.storage import Storage
 from strategy.engine import ShadowSignalEngine
 from strategy.paper import PaperTradingEngine
@@ -54,6 +55,19 @@ log = logging.getLogger("collector")
 def fmt_exc(exc: BaseException) -> str:
     """Never log a bare '' for an exception: always include the type name."""
     return f"{type(exc).__name__}: {exc}"
+
+
+def _best_effort(what: str, fn, *args, **kwargs) -> None:
+    """Health/quality bookkeeping must never kill a collector loop:
+    if the DB is locked beyond the storage retry budget (or any other
+    bookkeeping error), log and continue collecting. Market/book data
+    writes themselves are NOT best-effort — they retry in Storage and
+    propagate so the loop logs the lost cycle."""
+    try:
+        fn(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - bookkeeping isolation
+        log.warning("%s bookkeeping failed (continuing): %s",
+                    what, fmt_exc(exc))
 
 
 class Collector:
@@ -193,11 +207,14 @@ class Collector:
         if self.shadow is not None:
             self.shadow.set_categories(
                 {i.symbol: i.category for i in enriched if i.category})
-        self.storage.save_quality("lbank", "symbols_count", len(enriched))
+        _best_effort("symbols_count", self.storage.save_quality,
+                     "lbank", "symbols_count", len(enriched))
         if stats.get("history_rows"):
-            self.storage.save_quality(
-                "lbank", "symbol_history_rows", stats["history_rows"],
-                detail=f"absent={stats.get('absent_symbols', 0)}")
+            _best_effort("symbol_history_rows",
+                         self.storage.save_quality,
+                         "lbank", "symbol_history_rows",
+                         stats["history_rows"],
+                         detail=f"absent={stats.get('absent_symbols', 0)}")
         log.info("lbank symbols refreshed: %d (history +%d, absent %d)",
                  len(enriched), stats.get("history_rows", 0),
                  stats.get("absent_symbols", 0))
@@ -387,8 +404,9 @@ class Collector:
                 symbol, self.settings.orderbook_depth)
         except Exception as exc:  # degrade + log, never crash the loop
             log.warning("orderbook %s failed: %s", symbol, fmt_exc(exc))
-            self.storage.save_health("lbank.orderbook", "error",
-                                     f"{symbol}: {fmt_exc(exc)}")
+            _best_effort("orderbook health", self.storage.save_health,
+                         "lbank.orderbook", "error",
+                         f"{symbol}: {fmt_exc(exc)}")
             self._book_scheduler.record_attempt(symbol, attempt_ts)
             return -4  # network/API error is NOT an empty/bad book
         ts_ms = snap.ts_ms
@@ -398,17 +416,20 @@ class Collector:
             # after 5 consecutive, _book_loop pauses.
             log.error("EMPTY order book for %s at ts=%s — response shape "
                       "drift or dead endpoint; NOT storing", symbol, ts_ms)
-            self.storage.save_quality("lbank.orderbook", "empty_payload", 1,
-                                      detail=symbol)
+            _best_effort("empty_payload", self.storage.save_quality,
+                         "lbank.orderbook", "empty_payload", 1,
+                         detail=symbol)
             self._consecutive_bad += 1
-            self.storage.save_quality("lbank.orderbook", "consecutive_empty",
-                                      self._consecutive_bad, detail=symbol)
+            _best_effort("consecutive_empty", self.storage.save_quality,
+                         "lbank.orderbook", "consecutive_empty",
+                         self._consecutive_bad, detail=symbol)
             self._book_scheduler.record_attempt(symbol, attempt_ts)
             return -1
         stored = self.storage.save_orderbook(snap)
         if stored == 0:
-            self.storage.save_quality("duplicates", "lbank_orderbook", 1,
-                                      detail="rejected by UNIQUE(symbol, ts)")
+            _best_effort("book duplicates", self.storage.save_quality,
+                         "duplicates", "lbank_orderbook", 1,
+                         detail="rejected by UNIQUE(symbol, ts)")
             self._book_scheduler.record_attempt(
                 symbol, attempt_ts, recv_ts_ms=snap.recv_ts_ms,
                 success=snap.ts_quality == "recv")
@@ -417,11 +438,13 @@ class Collector:
             log.error("SANITY-REJECTED order book for %s at ts=%s "
                       "(best_bid/best_ask missing or bid >= ask); NOT storing",
                       symbol, ts_ms)
-            self.storage.save_quality("lbank.orderbook", "invalid_book", 1,
-                                      detail=symbol)
+            _best_effort("invalid_book", self.storage.save_quality,
+                         "lbank.orderbook", "invalid_book", 1,
+                         detail=symbol)
             self._consecutive_bad += 1
-            self.storage.save_quality("lbank.orderbook", "consecutive_empty",
-                                      self._consecutive_bad, detail=symbol)
+            _best_effort("consecutive_empty", self.storage.save_quality,
+                         "lbank.orderbook", "consecutive_empty",
+                         self._consecutive_bad, detail=symbol)
             self._book_scheduler.record_attempt(symbol, attempt_ts)
             return -2
         self._consecutive_bad = 0
@@ -468,8 +491,10 @@ class Collector:
         coverage = self.storage.mapping_coverage()
         for exchange in refreshed:
             if exchange in coverage:
-                self.storage.save_quality(
-                    "mapping", f"coverage_{exchange}", coverage[exchange])
+                _best_effort("mapping coverage",
+                             self.storage.save_quality,
+                             "mapping", f"coverage_{exchange}",
+                             coverage[exchange])
         self._mapping_built_mono = time.monotonic()
         log.info("mapping built: coverage=%s mapped=%d",
                  coverage, len(self.mapping))
@@ -521,11 +546,13 @@ class Collector:
     def _external_source_failed(self, name: str, exc: BaseException) -> None:
         if isinstance(exc, (BybitDrift, BinanceDrift)):
             log.error("SCHEMA DRIFT on %s: %s", name, exc)
-            self.storage.save_health(name, "schema_drift", str(exc)[:400])
+            _best_effort("external health", self.storage.save_health,
+                         name, "schema_drift", str(exc)[:400])
         else:
             log.warning("external %s failed: %s -> core mode",
                         name, fmt_exc(exc))
-            self.storage.save_health(name, "degraded", fmt_exc(exc)[:400])
+            _best_effort("external health", self.storage.save_health,
+                         name, "degraded", fmt_exc(exc)[:400])
 
     def _quality_for(self, ts_ms: int, now_ms: int) -> str:
         """fresh iff the exchange timestamp is within EXTERNAL_STALENESS_S
@@ -590,10 +617,11 @@ class Collector:
         fresh_oi, stale_oi = self._store_external(name, oi_map, fund_map,
                                                   now_ms)
         self._divergence_check(name, price_map, now_ms)
-        self.storage.save_health(
-            name, "ok" if fresh_oi else "stale",
-            f"oi={len(oi_map)} fresh={fresh_oi} stale={stale_oi} "
-            f"funding={len(fund_map)} symbols={len(ext_symbols)}")
+        _best_effort("external health", self.storage.save_health,
+                     name, "ok" if fresh_oi else "stale",
+                     f"oi={len(oi_map)} fresh={fresh_oi} "
+                     f"stale={stale_oi} funding={len(fund_map)} "
+                     f"symbols={len(ext_symbols)}")
         return fresh_oi > 0
 
     def _store_external(self, exchange: str,
@@ -671,7 +699,8 @@ class Collector:
     def _set_mode(self, mode: str, why: str) -> None:
         if mode != self.mode:
             log.info("mode %s -> %s (%s)", self.mode, mode, why)
-            self.storage.save_health("mode", mode, why)
+            _best_effort("mode health", self.storage.save_health,
+                         "mode", mode, why)
             self.mode = mode
 
     async def _external_cycle(self) -> str:
@@ -701,8 +730,8 @@ class Collector:
                 raise
             except Exception as exc:  # noqa: BLE001
                 log.error("external cycle failed: %s", fmt_exc(exc))
-                self.storage.save_health(
-                    "external", "error", fmt_exc(exc)[:400])
+                _best_effort("external health", self.storage.save_health,
+                             "external", "error", fmt_exc(exc)[:400])
                 status = "degraded"
             elapsed = time.monotonic() - started
             interval = self.settings.external_poll_interval_s
@@ -720,6 +749,15 @@ class Collector:
         stays in report.py. All metrics land in one transaction."""
         now_ms = int(time.time() * 1000)
         quality_rows: list[tuple[str, str, float, str]] = []
+        try:
+            self._quality_cycle_inner(now_ms, quality_rows)
+        except Exception as exc:  # noqa: BLE001 - bookkeeping isolation
+            log.warning("quality cycle failed (continuing): %s",
+                        fmt_exc(exc))
+
+    def _quality_cycle_inner(
+            self, now_ms: int,
+            quality_rows: list[tuple[str, str, float, str]]) -> None:
         with self.storage.transaction():
             # S4.1: the collector NEVER deletes data. Pre-S4.1 retention
             # settings are deprecated/ignored; pruning is explicit via
@@ -782,7 +820,8 @@ class Collector:
         else:
             await self.poll_external()
         self._quality_cycle()
-        self.storage.save_health("lbank.cycle", "ok", "heartbeat")
+        _best_effort("cycle health", self.storage.save_health,
+                     "lbank.cycle", "ok", "heartbeat")
         return stats
 
     async def _market_loop(self) -> None:
@@ -791,10 +830,17 @@ class Collector:
             try:
                 await self.poll_market()
                 self._quality_cycle()
-                self.storage.save_health("lbank.cycle", "ok", "heartbeat")
+                _best_effort("cycle health", self.storage.save_health,
+                             "lbank.cycle", "ok", "heartbeat")
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001
+                # Includes database-locked beyond the storage retry
+                # budget: log the lost cycle and keep looping — a
+                # transient lock must never kill the collector.
                 log.error("market cycle failed: %s", fmt_exc(exc))
-                self.storage.save_health("lbank.cycle", "error", fmt_exc(exc)[:400])
+                _best_effort("cycle health", self.storage.save_health,
+                             "lbank.cycle", "error", fmt_exc(exc)[:400])
             elapsed = time.monotonic() - started
             await asyncio.sleep(max(0.0, self.settings.market_interval_s - elapsed))
 
@@ -806,17 +852,17 @@ class Collector:
             await asyncio.sleep(self.settings.symbol_refresh_interval_s)
             try:
                 await self.refresh_symbols()
-                self.storage.save_health(
-                    "lbank.symbols", "ok",
-                    f"{len(self.symbols)} symbols")
+                _best_effort("symbols health", self.storage.save_health,
+                             "lbank.symbols", "ok",
+                             f"{len(self.symbols)} symbols")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 log.error("symbol refresh failed; keeping previous "
                           "universe (%d symbols): %s",
                           len(self.symbols), fmt_exc(exc))
-                self.storage.save_health(
-                    "lbank.symbols", "error", fmt_exc(exc)[:400])
+                _best_effort("symbols health", self.storage.save_health,
+                             "lbank.symbols", "error", fmt_exc(exc)[:400])
 
     async def _book_loop(self) -> None:
         # The shared global limiter paces ALL requests; this loop also
@@ -855,10 +901,11 @@ class Collector:
                     log.error("book loop PAUSED %.0fs after %d consecutive "
                               "empty/invalid books (flagged in report.py)",
                               pause, consecutive_bad)
-                    self.storage.save_health(
+                    _best_effort(
+                        "book pause health", self.storage.save_health,
                         "lbank.orderbook", "paused",
-                        f"{consecutive_bad} consecutive empty/invalid books; "
-                        f"paused {pause:.0f}s")
+                        f"{consecutive_bad} consecutive empty/invalid "
+                        f"books; paused {pause:.0f}s")
                     await asyncio.sleep(pause)
                     consecutive_bad = 0
                     self._next_book_slot_mono = None  # no catch-up burst
@@ -881,7 +928,22 @@ class Collector:
         external service task when enabled. Cancellation (Ctrl-C / task
         cancel) stops all loops cleanly; a crashing loop cancels the rest
         instead of leaving a half-running collector."""
-        await self.refresh_symbols()
+        # Initial universe refresh: a restart can collide with a
+        # running aggregation holding the write lock. Storage already
+        # retries internally; retry the refresh itself a few times on
+        # lock errors rather than exiting before any loop starts
+        # (which turned transient locks into multi-minute gaps).
+        for attempt in range(1, 6):
+            try:
+                await self.refresh_symbols()
+                break
+            except Exception as exc:  # noqa: BLE001
+                if not is_lock_error(exc) or attempt == 5:
+                    raise
+                log.warning("initial symbol refresh locked "
+                            "(attempt %d/5), retrying: %s",
+                            attempt, fmt_exc(exc))
+                await asyncio.sleep(min(2.0 * attempt, 10.0))
         self._symbol_task = asyncio.create_task(
             self._symbol_refresh_loop(), name="symbols")
         tasks = [asyncio.create_task(self._market_loop(), name="market"),
