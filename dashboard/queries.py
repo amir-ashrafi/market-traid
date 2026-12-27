@@ -599,3 +599,138 @@ def ml_status(signals_db_path: str | Path) -> dict[str, Any]:
         return out
     finally:
         conn.close()
+
+
+def paper_status(signals_db_path: str | Path,
+                 account_id: str | None = None) -> dict[str, Any]:
+    """Stage-7 paper account summary (read-only, display only).
+
+    Simulated fills are modeled, not exchange-verified. Risk/SL/TP
+    settings are shown from config in the UI and are NOT editable
+    here: changing them goes through .env/CLI so every change is
+    explicit and audited in paper_audit.
+    """
+    out: dict[str, Any] = {
+        "available": False, "account": None, "open_positions": [],
+        "recent_orders": [], "recent_fills": [],
+        "closed_positions": 0, "closed_net_pnl_usd": 0.0,
+        "order_status": {}, "latest_comparison": None,
+        "note": "paper simulated fills only; modeled, not "
+                "exchange-verified; fees/slippage/funding are "
+                "assumptions; live trading blocked",
+    }
+    path = Path(signals_db_path)
+    if not path.exists():
+        return out
+    conn = connect_ro(path)
+    try:
+        if not _table_exists(conn, "paper_accounts"):
+            return out
+        if account_id:
+            row = conn.execute(
+                "SELECT * FROM paper_accounts WHERE account_id=?",
+                (account_id,)).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM paper_accounts ORDER BY created_ts "
+                "LIMIT 1").fetchone()
+        if row is None:
+            return out
+        out["available"] = True
+        account = dict(row)
+        account_id = account["account_id"]
+        unrealized = 0.0
+        if _table_exists(conn, "paper_positions"):
+            unrealized = float(conn.execute(
+                "SELECT COALESCE(SUM(unrealized_pnl),0) "
+                "FROM paper_positions WHERE account_id=? "
+                "AND status='open'", (account_id,)).fetchone()[0])
+            out["open_positions"] = [dict(r) for r in conn.execute(
+                "SELECT symbol, hypothesis, direction, entry_ts, "
+                "entry_price, mark_price, stop_loss, take_profit, qty, "
+                "notional_usd, leverage, margin_usd, unrealized_pnl, "
+                "fees_usd, funding_usd FROM paper_positions "
+                "WHERE account_id=? AND status='open' "
+                "ORDER BY entry_ts LIMIT 50", (account_id,))]
+            closed = conn.execute(
+                "SELECT COUNT(*) n, COALESCE(SUM(net_pnl),0) pnl "
+                "FROM paper_positions WHERE account_id=? "
+                "AND status='closed'", (account_id,)).fetchone()
+            out["closed_positions"] = closed["n"]
+            out["closed_net_pnl_usd"] = float(closed["pnl"])
+        account["unrealized_pnl_usd"] = unrealized
+        account["equity_usd"] = float(account["cash_usd"] or 0) \
+            + float(account["margin_usd"] or 0) + unrealized
+        out["account"] = account
+        if _table_exists(conn, "orders"):
+            out["recent_orders"] = [dict(r) for r in conn.execute(
+                "SELECT order_id, symbol, kind, side, qty, filled_qty, "
+                "avg_fill_price, status, reason, created_ts "
+                "FROM orders WHERE account_id=? "
+                "ORDER BY created_ts DESC LIMIT 50", (account_id,))]
+            for r in conn.execute(
+                    "SELECT status, COUNT(*) n FROM orders "
+                    "WHERE account_id=? GROUP BY status", (account_id,)):
+                out["order_status"][r["status"]] = r["n"]
+        if _table_exists(conn, "fills"):
+            out["recent_fills"] = [dict(r) for r in conn.execute(
+                "SELECT fill_id, order_id, symbol, side, qty, price, "
+                "fee_usd, slippage_usd, ts FROM fills "
+                "WHERE account_id=? ORDER BY ts DESC LIMIT 50",
+                (account_id,))]
+        if _table_exists(conn, "paper_comparisons"):
+            comp = conn.execute(
+                "SELECT comparison_id, created_ts, start_ms, end_ms, "
+                "report_json FROM paper_comparisons "
+                "WHERE account_id=? ORDER BY created_ts DESC LIMIT 1",
+                (account_id,)).fetchone()
+            if comp is not None:
+                report = json.loads(comp["report_json"] or "{}")
+                out["latest_comparison"] = {
+                    "comparison_id": comp["comparison_id"],
+                    "created_ts": comp["created_ts"],
+                    "start_ms": comp["start_ms"],
+                    "end_ms": comp["end_ms"],
+                    "paper": report.get("paper", {}),
+                    "backtest": report.get("backtest", {}),
+                    "net_pnl_diff_usd": report.get("net_pnl_diff_usd"),
+                    "matched": len(report.get("matched", [])),
+                    "missed_in_paper": len(
+                        report.get("missed_in_paper", [])),
+                    "extra_in_paper": len(
+                        report.get("extra_in_paper", [])),
+                    "note": report.get("note", ""),
+                }
+        return out
+    finally:
+        conn.close()
+
+
+def execution_status(signals_db_path: str | Path,
+                     settings=None) -> dict[str, Any]:
+    """Stage-8 execution-prep status (read-only).
+
+    Gates state + mock/paper audit counts. Live is impossible:
+    private LBank futures API UNCONFIRMED, code-level flag False.
+    """
+    from config.settings import get_settings
+    from strategy.execution import execution_prep_status
+    audit: dict[str, Any] = {"entries": 0, "by_action": {},
+                             "by_adapter": {}}
+    path = Path(signals_db_path)
+    if path.exists():
+        conn = connect_ro(path)
+        try:
+            if _table_exists(conn, "execution_audit"):
+                audit["by_action"] = {
+                    r[0]: r[1] for r in conn.execute(
+                        "SELECT action, COUNT(*) FROM execution_audit "
+                        "GROUP BY action")}
+                audit["by_adapter"] = {
+                    r[0]: r[1] for r in conn.execute(
+                        "SELECT adapter, COUNT(*) FROM execution_audit "
+                        "GROUP BY adapter")}
+                audit["entries"] = sum(audit["by_action"].values())
+        finally:
+            conn.close()
+    return execution_prep_status(settings or get_settings(), audit)

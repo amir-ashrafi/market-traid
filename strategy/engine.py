@@ -53,6 +53,7 @@ class ShadowSignalEngine:
         run_id: str = "shadow-run",
         categories: Optional[dict[str, str]] = None,
         ml_predictor=None,
+        paper_engine=None,
     ) -> None:
         self.s = settings
         self.store = store
@@ -63,6 +64,10 @@ class ShadowSignalEngine:
         # cost gate + risk manager keep full authority. Disabled by
         # default (ML_ENABLE=false) until validated out-of-sample.
         self.ml_predictor = ml_predictor if settings.ml_enable else None
+        # Paper trading (stage 7): receives ONLY risk-approved shadow
+        # signals and creates simulated orders. It has no network
+        # client; a paper failure must never break shadow logging.
+        self.paper_engine = paper_engine
         self.risk = RiskManager(settings)
         self.categories = dict(categories or {})
         self._state: dict[str, _SymbolState] = {}
@@ -427,6 +432,13 @@ class ShadowSignalEngine:
             if self.store is not None:
                 self.store.save_position(position)
                 self.store.update_signal_status(candidate.signal_id, "open")
+            if self.paper_engine is not None:
+                try:
+                    self.paper_engine.submit_signal(
+                        candidate, decision, snap)
+                except Exception as exc:  # noqa: BLE001 - isolation
+                    log.error("paper submit failed for %s: %s",
+                              candidate.signal_id, exc)
 
     def update_outcomes(self, symbol: str, ts_ms: int, price: float,
                         low: Optional[float] = None,

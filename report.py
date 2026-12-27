@@ -346,6 +346,8 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
         lines += _shadow_summary(db_path, s)
         lines += _backtest_summary(db_path, s)
         lines += _ml_summary(db_path, s)
+        lines += _paper_summary(db_path, s)
+        lines += _execution_summary(db_path, s)
         lines += ["", "NOTE: ext_* tables are 'external reference — NOT LBank data'.",
                   "NOTE: S2.2 two-tier book cadence at defaults is ~6.7s for "
                   "hot symbols and ~44.4s for baseline symbols inside a "
@@ -705,4 +707,62 @@ def _ml_summary(db_path: Path, settings) -> list[str]:
         f"shadow_predictions={ml['predictions']}")
     for warning in latest.get("warnings", []):
         out.append(f"  WARNING: {warning}")
+    return out
+
+
+def _paper_summary(db_path: Path, settings) -> list[str]:
+    """Stage-7 paper account from signals.db (read-only).
+
+    Simulated fills are modeled, not exchange-verified; live trading
+    is blocked and no network order path exists."""
+    from dashboard.queries import paper_status
+    signals_db = settings.signals_db_path or str(
+        Path(db_path).with_name("signals.db"))
+    p = paper_status(signals_db, settings.paper_account_id)
+    out = ["", "Paper trading (stage 7, simulated fills only; modeled, "
+           "not exchange-verified; live blocked):"]
+    if not p["available"] or p["account"] is None:
+        out.append("  (no paper account yet; PAPER_ENABLE=false by "
+                   "default — see paper.py status)")
+        return out
+    a = p["account"]
+    out.append(
+        f"  account={a['account_id']} equity_modeled="
+        f"${a['equity_usd']:.2f} cash=${a['cash_usd']:.2f} "
+        f"margin=${a['margin_usd']:.2f} realized_net="
+        f"${a['realized_pnl_usd']:.2f} kill_switch="
+        f"{bool(a['kill_switch'])}")
+    out.append(
+        f"  open={len(p['open_positions'])} "
+        f"closed={p['closed_positions']} closed_net="
+        f"${p['closed_net_pnl_usd']:.2f} orders={p['order_status']}")
+    comp = p["latest_comparison"]
+    if comp:
+        out.append(
+            f"  latest paper-vs-backtest: net_diff="
+            f"{comp['net_pnl_diff_usd']} matched={comp['matched']} "
+            f"missed={comp['missed_in_paper']} "
+            f"extra={comp['extra_in_paper']}")
+    return out
+
+
+def _execution_summary(db_path: Path, settings) -> list[str]:
+    """Stage-8 execution preparation (offline only; live impossible)."""
+    from dashboard.queries import execution_status
+    signals_db = settings.signals_db_path or str(
+        Path(db_path).with_name("signals.db"))
+    e = execution_status(signals_db, settings)
+    gates = e["gates"]
+    out = ["", "Execution preparation (stage 8, OFFLINE only; live "
+           "impossible — private LBank futures API UNCONFIRMED):",
+           f"  private_api_confirmed={e['private_api_confirmed']} "
+           f"live_possible={e['live_possible']} "
+           f"gates_open={sum(gates['gates'].values())}/"
+           f"{len(gates['gates'])} blockers={gates['blockers']}",
+           f"  adapters: mock/paper_bridge available; "
+           f"lbank_private DISABLED skeleton (raises on any call)",
+           f"  audit entries={e['audit'].get('entries', 0)} "
+           f"by_adapter={e['audit'].get('by_adapter', {})}",
+           "  next step: written LBank support confirmation "
+           "(see README stage-8 runbook) — do not guess endpoints"]
     return out

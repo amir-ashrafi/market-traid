@@ -45,6 +45,7 @@ from data.models import (ExtFundingPoint, ExtOIPoint, ExtPriceQuote,
 from data.quality import IncrementalGapTracker, expected_interval_s
 from data.storage import Storage
 from strategy.engine import ShadowSignalEngine
+from strategy.paper import PaperTradingEngine
 from strategy.store import SignalsStore
 
 log = logging.getLogger("collector")
@@ -113,8 +114,11 @@ class Collector:
         # Disabled only by SHADOW_ENABLE=false; store lives next to bot.db
         # unless SIGNALS_DB_PATH overrides it.
         self.shadow: Optional[ShadowSignalEngine] = None
+        self.paper: Optional[PaperTradingEngine] = None
         self._shadow_store: Optional[SignalsStore] = None
-        if settings.shadow_enable:
+        # Paper needs the shadow signal source, so enabling paper
+        # also enables shadow logging even if SHADOW_ENABLE=false.
+        if settings.shadow_enable or settings.paper_enabled:
             signals_path = settings.signals_db_path or str(
                 storage.path.with_name("signals.db"))
             self._shadow_store = SignalsStore(signals_path)
@@ -139,10 +143,20 @@ class Collector:
                     log.error("ML model load failed, ML disabled: %s",
                               exc)
                     ml_predictor = None
+            paper_engine = None
+            if settings.paper_enabled:
+                # Simulated fills only; PaperTradingEngine has no
+                # network client and refuses live mode outright.
+                paper_engine = PaperTradingEngine(
+                    settings, self._shadow_store)
+                self.paper = paper_engine
+                log.info("paper trading enabled: account %s "
+                         "(simulated fills, no network orders)",
+                         paper_engine.account_id)
             self.shadow = ShadowSignalEngine(
                 settings, store=self._shadow_store,
                 run_id=f"live-{int(time.time() * 1000)}",
-                ml_predictor=ml_predictor)
+                ml_predictor=ml_predictor, paper_engine=paper_engine)
 
     # ---------- LBank ----------
     async def refresh_symbols(self) -> dict[str, int]:
@@ -230,6 +244,15 @@ class Collector:
                     self.shadow.on_market_batch(snaps)
                 except Exception as exc:  # shadow must never break collection
                     log.error("shadow engine market feed failed: %s",
+                              fmt_exc(exc))
+            if self.paper is not None:
+                try:
+                    # After shadow: orders created from this batch's
+                    # approved signals fill on this first post-signal
+                    # quote; existing paper positions mark/exit here.
+                    self.paper.on_market_batch(snaps)
+                except Exception as exc:  # paper must never break collection
+                    log.error("paper engine market feed failed: %s",
                               fmt_exc(exc))
         if missing:
             log.warning("symbols missing vs previous cycle: %d (%s%s)",
@@ -410,6 +433,11 @@ class Collector:
                 self.shadow.on_book(snap)
             except Exception as exc:
                 log.error("shadow engine book feed failed: %s", fmt_exc(exc))
+        if self.paper is not None:
+            try:
+                self.paper.on_book(snap)
+            except Exception as exc:
+                log.error("paper engine book feed failed: %s", fmt_exc(exc))
         self._gap_tracker.observe(
             "lbank_orderbook", symbol, snap.ts_ms,
             self._book_scheduler.cadence_s(symbol)

@@ -293,6 +293,65 @@ class Settings:
     ml_threshold: float = field(
         default_factory=lambda: _env_float("ML_THRESHOLD", 0.6))
 
+    # --- Paper trading (stage 7; simulated fills only, no network) ---
+    # Enabled by PAPER_ENABLE=true OR TRADING_MODE=paper. Paper orders
+    # are local ledger entries priced from collected market/book data;
+    # there is no live-order client in this codebase and live mode is
+    # blocked outright until a later, separately approved stage.
+    paper_enable: bool = field(
+        default_factory=lambda: _env_bool("PAPER_ENABLE", False))
+    paper_account_id: str = field(
+        default_factory=lambda: _env_str("PAPER_ACCOUNT_ID", "paper-main"))
+    paper_starting_equity_usd: float = field(
+        default_factory=lambda: _env_float(
+            "PAPER_STARTING_EQUITY_USD", 10_000.0))
+    # Fraction of requested qty filled per quote attempt. 1.0 = full
+    # simulated fill; <1.0 exercises partial fills across later quotes.
+    paper_fill_fraction: float = field(
+        default_factory=lambda: _env_float("PAPER_FILL_FRACTION", 1.0))
+    # Pending entry remainder expires after this many seconds
+    # (0 = never). A partially filled entry then becomes terminal
+    # 'partial'; an unfilled entry becomes 'cancelled'.
+    paper_order_expiry_s: float = field(
+        default_factory=lambda: _env_float("PAPER_ORDER_EXPIRY_S", 300.0))
+    paper_kill_switch: bool = field(
+        default_factory=lambda: _env_bool("PAPER_KILL_SWITCH", False))
+    paper_flatten_on_kill: bool = field(
+        default_factory=lambda: _env_bool(
+            "PAPER_FLATTEN_ON_KILL", False))
+
+    # --- Execution preparation (stage 8; OFFLINE ONLY) ---
+    # Multi-gate live enablement design; EVERY gate defaults closed.
+    # Even with all config gates open, live submission stays
+    # impossible: strategy/execution.py has a code-level
+    # PRIVATE_API_CONFIRMED=False flag (private LBank futures API is
+    # UNCONFIRMED) and assert_safe_mode refuses live mode outright.
+    # Key presence is a boolean only — secret values are never read
+    # into settings, logged, or displayed.
+    execution_ack_phrase: str = field(
+        default_factory=lambda: _env_str("EXECUTION_ACK_PHRASE", ""))
+    execution_max_capital_usd: float = field(
+        default_factory=lambda: _env_float(
+            "EXECUTION_MAX_CAPITAL_USD", 0.0))
+    # Hard ceiling for the "small capital" gate; the configured cap
+    # must be > 0 and <= this ceiling to count as open.
+    execution_capital_cap_ceiling_usd: float = field(
+        default_factory=lambda: _env_float(
+            "EXECUTION_CAPITAL_CAP_CEILING_USD", 1000.0))
+    execution_key_present: bool = field(
+        default_factory=lambda: bool(
+            os.environ.get("LBANK_API_KEY", "").strip())
+        and bool(os.environ.get("LBANK_API_SECRET", "").strip()))
+    execution_trade_only_confirmed: bool = field(
+        default_factory=lambda: _env_bool(
+            "EXECUTION_TRADE_ONLY_CONFIRMED", False))
+    execution_fee_tier_confirmed: bool = field(
+        default_factory=lambda: _env_bool(
+            "EXECUTION_FEE_TIER_CONFIRMED", False))
+    execution_kill_switch: bool = field(
+        default_factory=lambda: _env_bool(
+            "EXECUTION_KILL_SWITCH", False))
+
     # --- data quality (Stage 1 additions) ---
     # Decoupled loops: marketData is ONE bulk request every market_interval_s;
     # order-book requests run through the SAME global limiter
@@ -462,6 +521,20 @@ class Settings:
               "ML_WALK_FORWARD_FOLDS must be in [0, 20]")
         check(0.0 < self.ml_threshold < 1.0,
               "ML_THRESHOLD must be in (0, 1)")
+        check(bool(self.paper_account_id.strip())
+              and all(ch.isalnum() or ch in "-_"
+                      for ch in self.paper_account_id),
+              "PAPER_ACCOUNT_ID must be non-empty [A-Za-z0-9_-]")
+        check(self.paper_starting_equity_usd > 0,
+              "PAPER_STARTING_EQUITY_USD must be > 0")
+        check(0.0 < self.paper_fill_fraction <= 1.0,
+              "PAPER_FILL_FRACTION must be in (0, 1]")
+        check(self.paper_order_expiry_s >= 0,
+              "PAPER_ORDER_EXPIRY_S must be >= 0 (0 = never)")
+        check(self.execution_max_capital_usd >= 0,
+              "EXECUTION_MAX_CAPITAL_USD must be >= 0 (0 = gate closed)")
+        check(0 < self.execution_capital_cap_ceiling_usd <= 100_000,
+              "EXECUTION_CAPITAL_CAP_CEILING_USD must be in (0, 100000]")
         check(self.orderbook_retention_s >= 0, "ORDERBOOK_RETENTION_S must be >= 0")
         check(self.retention_full_days >= 0, "RETENTION_FULL_DAYS must be >= 0")
         check(0 < self.retention_raw_keep_days <= 3650,
@@ -473,11 +546,25 @@ class Settings:
         check(self.retention_gap_threshold_s > 0,
               "RETENTION_GAP_THRESHOLD_S must be > 0")
 
+    @property
+    def paper_enabled(self) -> bool:
+        """Paper stage is on via PAPER_ENABLE or TRADING_MODE=paper."""
+        return bool(self.paper_enable or self.trading_mode == "paper")
+
     def assert_safe_mode(self) -> None:
-        if self.trading_mode == "live" and not (self.live_trading and self.live_ack):
+        # Stage 8 is execution PREPARATION only (offline mock/paper
+        # adapters). There is deliberately NO live-order client to
+        # construct: live mode/flags are blocked outright, not
+        # merely gated, until LBank confirms the private futures
+        # API in writing and a separately reviewed change flips the
+        # code-level PRIVATE_API_CONFIRMED flag.
+        if self.trading_mode == "live" or self.live_trading \
+                or self.live_ack:
             raise RuntimeError(
-                "Live trading requires LIVE_TRADING=true AND LIVE_TRADING_ACK=true "
-                "(manual confirmation). Refusing to run in live mode."
+                "Live trading is blocked: private LBank futures API is "
+                "UNCONFIRMED and no live execution exists (stage 8 is "
+                "offline preparation only). Refusing to run "
+                "with TRADING_MODE=live or LIVE_TRADING/LIVE_TRADING_ACK."
             )
 
 

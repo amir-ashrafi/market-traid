@@ -1,7 +1,8 @@
 # LBANK_AI_BOT
 
 Order-flow signal system for LBank USDT perpetual futures. **Signal-only by
-default; live trading does not exist yet (Stage 6).**
+default; paper trading is simulated-only and live trading does not
+exist yet.**
 
 ## Setup
 
@@ -46,6 +47,14 @@ cp .env.example .env   # optional; defaults are safe (external disabled)
 .venv/bin/python ml.py train --signals-db data/signals.db
 .venv/bin/python ml.py evaluate --signals-db data/signals.db
 .venv/bin/python ml.py predict-smoke --signals-db data/signals.db
+
+# Paper trading (stage 7, simulated fills only; offline status/compare):
+.venv/bin/python paper.py status --signals-db data/signals.db
+.venv/bin/python paper.py compare --signals-db data/signals.db \
+    --db data/bot.db --start 2026-12-01 --end 2026-12-20 --store
+.venv/bin/python paper.py kill --signals-db data/signals.db --flatten
+.venv/bin/python paper.py release-kill --signals-db data/signals.db
+# Enable in collector with PAPER_ENABLE=true or TRADING_MODE=paper.
 
 # Read-only dashboard (data health only; no trading controls, no live calls):
 .venv/bin/pip install streamlit       # if missing
@@ -351,6 +360,120 @@ with >=100 net wins and >=100 non-wins** — and even then the model
 is only a candidate until `ml.py evaluate` confirms it on later
 real data. Prefer 1,000+ outcomes over 30+ days before trusting
 calibrated probabilities for any filtering decision.
+
+## Paper trading (stage 7)
+
+Simulated account/orders on top of approved shadow signals. Enable
+with `PAPER_ENABLE=true` **or** `TRADING_MODE=paper` (paper also turns
+on shadow logging, its signal source). **Live trading is blocked
+outright**: `TRADING_MODE=live` or `LIVE_TRADING`/`LIVE_TRADING_ACK`
+refuse startup, and the paper module contains no exchange/HTTP client
+at all — it cannot send a network order.
+
+- **Risk first**: only S3-approved signals reach paper; the paper
+  account re-checks risk against its own equity/open positions
+  (veto, leverage cap 3x, max 3 concurrent, category cap, daily
+  loss/profit target, kill switch, available-cash margin cap that can
+  only reduce size).
+- **Simulated fills**: entry/exit priced from fresh book bid/ask when
+  available, else last price with pessimistic spread, plus adverse
+  slippage and taker fees. `PAPER_FILL_FRACTION<1` fills that fraction
+  of the requested qty per quote (partial fills across quotes);
+  pending entry remainders expire after `PAPER_ORDER_EXPIRY_S`.
+  Order states: pending -> filled / partial / cancelled / rejected.
+  Deterministic client order IDs make resubmission idempotent.
+- **Honest ledger**: every order, fill, fee, funding accrual and PnL
+  component persists in `signals.db` (`orders`, `fills`,
+  `paper_positions`, `paper_accounts`, `pnl_ledger`, `paper_audit`).
+  Cash/margin/equity accounting is explicit; slippage is embedded in
+  fill prices and recorded per fill for attribution, never
+  double-subtracted. SL/TP/timeout exits use SL-first ambiguity.
+  Restarting the collector recovers account, open positions and
+  pending orders from SQLite; config never silently resets an
+  existing account.
+- **Controls**: `PAPER_KILL_SWITCH` / `paper.py kill [--flatten]`
+  blocks and cancels new entries and can flatten open paper positions
+  (simulated exits fill on the next collected quote when no quote is
+  supplied); every change is audited. Dashboard paper page is
+  read-only: account, positions, orders/fills, PnL, latest stored
+  comparison, and display-only risk/SL/TP config (edit via .env/CLI).
+- **Paper vs backtest**: `paper.py compare` reports same-period
+  metrics side by side (vs a fresh backtest replay with `--db`, or
+  stored shadow positions without it), matched-trade fill/fee/
+  funding/slippage differences, and missed/extra trades with reasons
+  (partial fills, sizing, kill switch, rejection reasons).
+
+**Caveat:** simulated fills are *modeled*, not exchange-verified.
+They say nothing about real queue position, partial-fill probability,
+latency, or the owner's actual fee tier. Paper PnL is an accounting
+exercise until compared against real fills in a later stage.
+
+## Execution preparation (stage 8, OFFLINE ONLY — live impossible)
+
+Stage 8 builds the execution *interface and safety machinery* and
+exercises it against a mock exchange and the stage-7 paper engine.
+**There is no live order path.** The private LBank futures API
+(orders, positions, SL/TP, clientOrderId, fills, testnet) is
+**UNCONFIRMED** — no official documentation was found through
+official routes. `strategy/execution.py:LBankPrivateAdapter` is a
+disabled skeleton that raises `PrivateApiNotConfirmed` on any call
+and contains no guessed endpoints/parameters/signing.
+
+- **State machine**: order intents only from risk-approved signals;
+  deterministic client order IDs (resubmit = idempotent replay, one
+  venue order); unknown submit outcome -> query/reconcile, **never**
+  blind resubmit; partial fills adjust the SL/TP bracket to exactly
+  the filled qty; cancel of a remainder keeps the bracket on the
+  filled part; cancel/replace cancels first; kill switch blocks new
+  entries and cancels open remainders; pre-trade re-checks
+  (fee/slippage vs expected move, capital, duplicates, concurrency,
+  leverage cap, daily loss) run immediately before submit. Every
+  action lands in the `execution_audit` ledger.
+- **Adapters**: `MockExchange` (scriptable partial fills, timeouts,
+  rejects) and `PaperAdapterBridge` (same state machine over stage-7
+  simulated fills). Dashboard "Execution prep" page and `report.py`
+  show gates state and audit counts read-only.
+- **Multi-gate live enablement** (every gate defaults closed):
+  `TRADING_MODE=live` + `LIVE_TRADING` + `LIVE_TRADING_ACK` + exact
+  `EXECUTION_ACK_PHRASE` + small-capital cap
+  (`EXECUTION_MAX_CAPITAL_USD` > 0 and <= ceiling, default $1,000) +
+  trade-only key present in `.env` (presence boolean only; secret
+  values are never read into settings or logged) +
+  `EXECUTION_TRADE_ONLY_CONFIRMED` + `EXECUTION_FEE_TIER_CONFIRMED`
+  + kill switch off + preflight + confirmed adapter. **Even with
+  every config gate open, live submission still fails** on the
+  code-level `PRIVATE_API_CONFIRMED = False` flag in
+  `strategy/execution.py`, and `Settings.assert_safe_mode` refuses
+  live mode at startup. Flipping that flag requires a reviewed code
+  change after written LBank confirmation — it is not an env knob.
+
+### Runbook: confirming the private API with LBank support
+
+Do not guess endpoints. Get written answers (full list:
+`SUPPORT_QUESTIONS` in `strategy/execution.py`, also shown on the
+dashboard Execution prep page) covering: private futures API
+existence/docs; auth/signing/IP allowlist; order placement
+parameters, position mode, precision/minimums; clientOrderId
+support + query-by-clientOrderId after timeout; native SL/TP
+trigger source and bracket semantics; positions/balances/leverage;
+fills + fee/funding history; private rate limits and error codes;
+testnet; exact account fee tier; private WebSocket streams;
+trade-only key permissions (withdrawals/transfers disabled).
+
+### First-live checklist (future, separately approved)
+
+1. Written support answers archived; adapter implemented against
+   documented endpoints only, fixture-tested, schema-drift checks.
+2. Testnet (if any) end-to-end: place/cancel/partial/SL/TP/reconcile
+   after forced timeout; kill switch drill.
+3. Trade-only key in `.env` (never in chat/git), IP allowlist if
+   supported, withdrawal permission verified OFF.
+4. All gates opened deliberately, capital cap at the smallest
+   viable amount, one symbol, max 1 position for the first session.
+5. Owner present for the first live session; manual confirmation
+   before the first order; audit ledger reviewed after every fill;
+   stop conditions (daily loss, unexpected fill/fee) agreed in
+   advance.
 
 ## Order-book resolution limit (read before using pump/dump signals)
 

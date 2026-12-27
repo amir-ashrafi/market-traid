@@ -125,6 +125,16 @@ def q_ml(signals_db: str) -> dict:
     return queries.ml_status(signals_db)
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def q_paper(signals_db: str, account_id: str) -> dict:
+    return queries.paper_status(signals_db, account_id)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def q_execution(signals_db: str) -> dict:
+    return queries.execution_status(signals_db)
+
+
 def _open_or_stop(db: str) -> bool:
     if not Path(db).exists():
         st.error(f"Database not found: `{db}`. Run the collector first "
@@ -465,6 +475,115 @@ def page_shadow() -> None:
                    f"{ml['note']}")
 
 
+@_refresh
+def page_paper() -> None:
+    st.subheader("7 · Paper trading (stage 7, simulated fills)")
+    st.warning("Paper only: fills are modeled from collected quotes, "
+               "not exchange-verified. No network orders exist and "
+               "live trading is blocked. Risk/SL/TP settings below "
+               "are display-only; change them via .env/CLI so changes "
+               "stay explicit and audited.")
+    settings = get_settings()
+    signals_db = settings.signals_db_path or str(
+        DB_PATH.with_name("signals.db"))
+    p = q_paper(signals_db, settings.paper_account_id)
+    st.caption(
+        f"Config: PAPER_ENABLE={settings.paper_enable} · "
+        f"TRADING_MODE={settings.trading_mode} · account "
+        f"{settings.paper_account_id} · starting equity "
+        f"${settings.paper_starting_equity_usd:,.2f} · risk/trade "
+        f"{settings.shadow_risk_pct:.2%} · leverage cap "
+        f"{settings.shadow_max_leverage:g}x · max positions "
+        f"{settings.shadow_max_positions} · stop "
+        f"{settings.shadow_stop_vol_mult:g}x vol (min "
+        f"{settings.shadow_min_stop_pct:.2%}) · reward:risk "
+        f"{settings.shadow_reward_risk:g} · kill switch "
+        f"{settings.paper_kill_switch}")
+    if not p["available"] or p["account"] is None:
+        st.info("No paper account yet — enable PAPER_ENABLE=true "
+                "(or TRADING_MODE=paper) and run the collector.")
+        return
+    a = p["account"]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Paper equity (modeled $)", f"{a['equity_usd']:,.2f}")
+    c2.metric("Cash / margin $",
+              f"{a['cash_usd']:,.2f} / {a['margin_usd']:,.2f}")
+    c3.metric("Realized net PnL $", f"{a['realized_pnl_usd']:,.2f}")
+    c4.metric("Kill switch", "ON" if a["kill_switch"] else "off")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Open paper positions", f"{len(p['open_positions']):,}")
+    c2.metric("Closed paper positions", f"{p['closed_positions']:,}")
+    c3.metric("Closed net PnL $", f"{p['closed_net_pnl_usd']:,.2f}")
+    c4.metric("Fees / funding $",
+              f"{a['fees_usd']:,.2f} / {a['funding_usd']:,.2f}")
+    if p["open_positions"]:
+        st.markdown("#### Open paper positions")
+        st.dataframe(pd.DataFrame(p["open_positions"]),
+                     use_container_width=True, hide_index=True)
+    if p["recent_orders"]:
+        st.markdown("#### Recent paper orders")
+        st.dataframe(pd.DataFrame(p["recent_orders"]),
+                     use_container_width=True, hide_index=True)
+    if p["recent_fills"]:
+        st.markdown("#### Recent simulated fills")
+        st.dataframe(pd.DataFrame(p["recent_fills"]),
+                     use_container_width=True, hide_index=True)
+    st.caption(f"Order status: {p['order_status']} · {p['note']}")
+    comp = p["latest_comparison"]
+    st.markdown("#### Paper vs backtest (latest stored comparison)")
+    if comp is None:
+        st.info("No stored comparison yet — run "
+                "`.venv/bin/python paper.py compare --signals-db "
+                "data/signals.db --db data/bot.db --start ... "
+                "--end ... --store`.")
+    else:
+        rows = []
+        for label in ("paper", "backtest"):
+            m = comp[label]
+            rows.append({"side": label, "trades": m.get("trades"),
+                         "win_rate": m.get("win_rate"),
+                         "net_pnl_usd": m.get("net_pnl_usd"),
+                         "profit_factor": m.get("profit_factor"),
+                         "max_drawdown_usd":
+                             m.get("max_drawdown_usd")})
+        st.dataframe(pd.DataFrame(rows), use_container_width=True,
+                     hide_index=True)
+        st.caption(
+            f"Net PnL diff (paper-backtest): "
+            f"{comp['net_pnl_diff_usd']} · matched {comp['matched']} · "
+            f"missed in paper {comp['missed_in_paper']} · extra in "
+            f"paper {comp['extra_in_paper']} · {comp['note']}")
+
+
+def page_execution() -> None:
+    st.subheader("8 · Execution preparation (stage 8, offline only)")
+    st.error("Live trading is IMPOSSIBLE in this stage: the private "
+             "LBank futures API is UNCONFIRMED and the code-level "
+             "PRIVATE_API_CONFIRMED flag is False. Mock/paper "
+             "adapters only; the LBank adapter is a disabled "
+             "skeleton that raises on any call.")
+    signals_db = settings.signals_db_path or str(
+        Path(DB_PATH).with_name("signals.db"))
+    e = q_execution(signals_db)
+    gates = e["gates"]["gates"]
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Live possible", str(e["live_possible"]))
+    c2.metric("Gates open", f"{sum(gates.values())}/{len(gates)}")
+    c3.metric("Audit entries", e["audit"].get("entries", 0))
+    st.markdown("#### Live-enablement gates (all default closed)")
+    st.dataframe([{"gate": k, "open": v} for k, v in gates.items()],
+                 use_container_width=True, hide_index=True)
+    st.caption(f"Blockers: {e['gates']['blockers']}")
+    st.markdown("#### Adapters")
+    for name, desc in e["adapters"].items():
+        st.write(f"- **{name}**: {desc}")
+    st.markdown("#### Questions for LBank support (written answers "
+                "required before any live code)")
+    for i, q in enumerate(e["support_questions"], 1):
+        st.write(f"{i}. {q}")
+    st.caption(e["note"])
+
+
 PAGES = {
     "Collector health": page_health,
     "Data quality": page_quality,
@@ -472,6 +591,8 @@ PAGES = {
     "Symbol detail": page_detail,
     "External reference": page_external,
     "Shadow signals": page_shadow,
+    "Paper trading": page_paper,
+    "Execution prep": page_execution,
 }
 
 

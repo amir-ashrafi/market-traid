@@ -1,10 +1,11 @@
 """Persistent shadow-signal store (separate signals.db, S3).
 
 Every signal is kept — approved, vetoed, cost-rejected, winning and
-losing. Nothing is cherry-picked or deleted. ``orders``/``fills`` exist
-as empty schema for the later paper stage; S3 never writes to them and
-nothing executes. PnL ledger components (gross, fees, funding) sum to
-net PnL; slippage is embedded in entry/exit prices, never double-counted.
+losing. Nothing is cherry-picked or deleted. Stage 7 paper trading
+writes simulated ``orders``/``fills``/``paper_positions`` here; fills
+are modeled from collected quotes, never sent to an exchange. PnL
+ledger components (gross, fees, funding) sum to net PnL; slippage is
+embedded in entry/exit prices, never double-counted.
 """
 from __future__ import annotations
 
@@ -53,7 +54,9 @@ CREATE TABLE IF NOT EXISTS pnl_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT, position_id TEXT, ts INTEGER,
     component TEXT, amount_usd REAL, note TEXT
 );
--- Designed empty for the paper stage (S5); S3 never writes here.
+-- Stage 7 paper orders/fills (simulated only). Extra paper columns
+-- are added by _migrate_paper_schema so pre-paper signals.db files
+-- upgrade in place without losing shadow history.
 CREATE TABLE IF NOT EXISTS orders (
     order_id TEXT PRIMARY KEY, signal_id TEXT, symbol TEXT, side TEXT,
     qty REAL, price REAL, status TEXT, created_ts INTEGER
@@ -96,6 +99,94 @@ CREATE INDEX IF NOT EXISTS idx_ml_predictions_signal
 """
 
 
+_PAPER_COLUMNS: dict[str, dict[str, str]] = {
+    "orders": {
+        "account_id": "TEXT", "client_order_id": "TEXT",
+        "position_id": "TEXT", "kind": "TEXT", "hypothesis": "TEXT",
+        "category": "TEXT", "direction": "TEXT",
+        "filled_qty": "REAL DEFAULT 0", "avg_fill_price": "REAL",
+        "reference_price": "REAL", "reason": "TEXT",
+        "updated_ts": "INTEGER", "last_attempt_ts": "INTEGER",
+        "metadata_json": "TEXT",
+    },
+    "fills": {
+        "account_id": "TEXT", "position_id": "TEXT", "side": "TEXT",
+        "reference_price": "REAL", "slippage_usd": "REAL DEFAULT 0",
+        "liquidity": "TEXT",
+    },
+    "pnl_ledger": {
+        "account_id": "TEXT", "order_id": "TEXT", "fill_id": "TEXT",
+    },
+}
+
+_PAPER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_accounts (
+    account_id TEXT PRIMARY KEY, starting_equity_usd REAL,
+    cash_usd REAL, margin_usd REAL, realized_pnl_usd REAL,
+    fees_usd REAL, funding_usd REAL, kill_switch INTEGER DEFAULT 0,
+    created_ts INTEGER, updated_ts INTEGER, config_json TEXT
+);
+CREATE TABLE IF NOT EXISTS paper_positions (
+    position_id TEXT PRIMARY KEY, account_id TEXT, signal_id TEXT,
+    run_id TEXT, symbol TEXT, category TEXT, hypothesis TEXT,
+    direction TEXT, decision_ts INTEGER, entry_ts INTEGER,
+    entry_price REAL, stop_loss REAL, take_profit REAL,
+    stop_distance_pct REAL, target_distance_pct REAL,
+    requested_qty REAL, qty REAL, closed_qty REAL DEFAULT 0,
+    notional_usd REAL, leverage REAL, margin_usd REAL DEFAULT 0,
+    status TEXT, exit_ts INTEGER, exit_price REAL, exit_reason TEXT,
+    gross_pnl REAL DEFAULT 0, fees_usd REAL DEFAULT 0,
+    funding_usd REAL DEFAULT 0, net_pnl REAL DEFAULT 0,
+    mark_price REAL, mark_ts INTEGER, unrealized_pnl REAL DEFAULT 0,
+    funding_rate REAL, fee_interval_s INTEGER,
+    last_funding_ts INTEGER, metadata_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_paper_pos_account_status
+    ON paper_positions(account_id, status);
+CREATE INDEX IF NOT EXISTS idx_paper_pos_signal
+    ON paper_positions(signal_id);
+CREATE TABLE IF NOT EXISTS paper_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT, ts INTEGER,
+    action TEXT, detail_json TEXT
+);
+CREATE TABLE IF NOT EXISTS execution_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, action TEXT,
+    adapter TEXT, detail_json TEXT
+);
+CREATE TABLE IF NOT EXISTS paper_comparisons (
+    comparison_id TEXT PRIMARY KEY, account_id TEXT, created_ts INTEGER,
+    start_ms INTEGER, end_ms INTEGER, report_json TEXT
+);
+"""
+
+
+def _migrate_paper_schema(conn: sqlite3.Connection) -> None:
+    """Add stage-7 paper columns/tables to an existing signals.db.
+
+    Idempotent and additive only: shadow signals/positions/ledger rows
+    are never rewritten or deleted by this migration.
+    """
+    for table, columns in _PAPER_COLUMNS.items():
+        existing = {row[1] for row in conn.execute(
+            f"PRAGMA table_info({table})")}
+        for name, decl in columns.items():
+            if name not in existing:
+                conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    conn.executescript(_PAPER_SCHEMA)
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_client_order_id "
+        "ON orders(client_order_id) WHERE client_order_id IS NOT NULL")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_orders_account_status "
+        "ON orders(account_id, status)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_fills_order ON fills(order_id)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pnl_ledger_account "
+        "ON pnl_ledger(account_id, ts)")
+
+
 class SignalsStore:
     def __init__(self, path: Path | str) -> None:
         self.path = str(path)
@@ -108,6 +199,7 @@ class SignalsStore:
             self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.executescript(SCHEMA)
+        _migrate_paper_schema(self.conn)
         self.conn.commit()
 
     def close(self) -> None:
@@ -285,6 +377,26 @@ class SignalsStore:
                 "metadata": json.loads(latest["metadata_json"] or "{}"),
             }
         return out
+
+    def save_execution_audit(self, entry: dict) -> None:
+        """Stage-8 audit ledger (mock/paper adapters only)."""
+        self.conn.execute(
+            "INSERT INTO execution_audit (ts, action, adapter, "
+            "detail_json) VALUES (?,?,?,?)",
+            (int(entry.get("ts_ms") or 0), str(entry.get("action")),
+             str(entry.get("adapter")), json.dumps(entry)))
+        self.conn.commit()
+
+    def execution_audit_summary(self) -> dict:
+        q = self.conn.execute
+        by_action = {r["action"]: r["n"] for r in q(
+            "SELECT action, COUNT(*) n FROM execution_audit "
+            "GROUP BY action")}
+        by_adapter = {r["adapter"]: r["n"] for r in q(
+            "SELECT adapter, COUNT(*) n FROM execution_audit "
+            "GROUP BY adapter")}
+        return {"entries": sum(by_action.values()),
+                "by_action": by_action, "by_adapter": by_adapter}
 
     def summary(self) -> dict:
         q = self.conn.execute
