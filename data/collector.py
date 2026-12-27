@@ -10,13 +10,17 @@ marketData cadence (~33s effective). New design:
   min_request_interval_s=1s), so total requests stay sequential and
   conservative. Per-symbol book cadence ~= N / (rate - 1/market_interval_s)
   (e.g. N=20, rate=1/s -> ~25s/symbol).
-- external layer optional, degrades gracefully to core mode.
+- external layer (S2.1): independent service task in --loop (mapping
+  refresh + OI/funding polling on its own cadence, per-source failure
+  isolation); optional and degrades gracefully to core mode. It never
+  blocks the market/book loops.
 - All external outputs are "external reference — NOT LBank data".
 - No live calls at import time or in tests; run via main.py only.
 """
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import time
 from typing import Optional
@@ -30,8 +34,8 @@ from data.external.bybit import BybitSource
 from data.external.divergence import DivergenceEvent, DivergenceTracker
 from data.external.mapping import SymbolMapper
 from data.lbank_client import LBankClient, parse_instrument, parse_market
-from data.models import (ExtFundingPoint, ExtOIPoint, MappingRecord,
-                         MarketSnapshot, SymbolInfo)
+from data.models import (ExtFundingPoint, ExtOIPoint, ExtPriceQuote,
+                         MappingRecord, MarketSnapshot, SymbolInfo)
 from data.quality import IncrementalGapTracker, expected_interval_s
 from data.storage import Storage
 
@@ -59,7 +63,8 @@ class Collector:
         self.binance = binance
         self.mapper = SymbolMapper(settings)
         self.divergence = DivergenceTracker(
-            settings.divergence_threshold, settings.divergence_sustain_s)
+            settings.divergence_threshold, settings.divergence_sustain_s,
+            max_gap_s=settings.external_staleness_s)
         self.symbols: list[SymbolInfo] = []
         self.mapping: dict[str, MappingRecord] = {}  # key: f"{exchange}|{lbank_symbol}"
         self.mode: str = "core"  # core | core+external_OI
@@ -83,6 +88,10 @@ class Collector:
         self._gap_tracker.seed(storage.conn, "lbank_market")
         self._gap_tracker.seed(storage.conn, "lbank_orderbook",
                                valid_only=True)
+        # external service state (S2.1)
+        self._external_lock = asyncio.Lock()
+        self._mapping_built_mono: Optional[float] = None
+        self._external_task: Optional[asyncio.Task] = None
 
     # ---------- LBank ----------
     async def refresh_symbols(self) -> None:
@@ -217,90 +226,209 @@ class Collector:
             self.settings.gap_multiplier)
         return stored
 
-    # ---------- mapping / external ----------
+    # ---------- mapping / external (S2.1 service) ----------
     def build_mapping(
-        self, lbank_prices: dict[str, float], ext_prices: dict[str, dict[str, float]]
+        self, lbank_prices: dict[str, float],
+        ext_prices: dict[str, dict[str, "float | ExtPriceQuote"]],
+        lbank_mark_prices: Optional[dict[str, float]] = None,
     ) -> list[MappingRecord]:
-        records = self.mapper.map_all(self.symbols, lbank_prices, ext_prices)
+        """Build + persist mapping for the given exchanges. Exchanges not
+        in ``ext_prices`` keep their previous mapping (one source failing
+        must not wipe the other's mapping)."""
+        records = self.mapper.map_all(
+            self.symbols, lbank_prices, ext_prices,
+            lbank_mark_prices=lbank_mark_prices)
+        refreshed = set(ext_prices)
         self.mapping = {
-            f"{r.exchange}|{r.lbank_symbol}": r for r in records if r.status == "mapped"
-        }
+            k: r for k, r in self.mapping.items()
+            if r.exchange not in refreshed}
+        self.mapping.update({
+            f"{r.exchange}|{r.lbank_symbol}": r
+            for r in records if r.status == "mapped"})
         self.storage.save_mapping(records)
-        for exchange, cov in self.storage.mapping_coverage().items():
-            self.storage.save_quality("mapping", f"coverage_{exchange}", cov)
-        unmapped = self.storage.unmapped_symbols()
-        log.info("mapping built: coverage=%s unmapped=%d",
-                 self.storage.mapping_coverage(), len(unmapped))
+        coverage = self.storage.mapping_coverage()
+        for exchange in refreshed:
+            if exchange in coverage:
+                self.storage.save_quality(
+                    "mapping", f"coverage_{exchange}", coverage[exchange])
+        self._mapping_built_mono = time.monotonic()
+        log.info("mapping built: coverage=%s mapped=%d",
+                 coverage, len(self.mapping))
         return records
 
+    async def refresh_external_mapping(self, force: bool = False) -> bool:
+        """Fetch bulk price universes (one request per source, sources in
+        parallel) and rebuild the mapping. Returns False when external is
+        disabled, no LBank prices are available yet, or every source
+        failed (previous mapping is kept)."""
+        if not self.settings.external_enable or not self.ext_sources:
+            return False
+        if not force and self.mapping and self._mapping_built_mono is not None \
+                and time.monotonic() - self._mapping_built_mono \
+                < self.settings.external_mapping_refresh_s:
+            return True  # still fresh
+        if not self.symbols or not self._latest_market:
+            return False  # wait for the market loop's first poll
+        names = list(self.ext_sources)
+        results = await asyncio.gather(
+            *(self.ext_sources[n].fetch_price_universe()  # type: ignore[attr-defined]
+              for n in names),
+            return_exceptions=True)
+        ext_prices: dict[str, dict[str, ExtPriceQuote]] = {}
+        for name, result in zip(names, results):
+            if isinstance(result, BaseException):
+                self._external_source_failed(name, result)
+            elif result:
+                ext_prices[name] = result
+        if not ext_prices:
+            if self.mapping:
+                # keep polling with the previous mapping; a failed
+                # refresh must not take a working external layer down
+                log.warning("external mapping refresh failed; "
+                            "keeping previous mapping (%d symbols)",
+                            len(self.mapping))
+                self._mapping_built_mono = time.monotonic()
+                return True
+            self._set_mode("core", "external mapping unavailable")
+            return False
+        lbank_last = {sym: sn.last_price for sym, sn in
+                      self._latest_market.items() if sn.last_price}
+        lbank_mark = {sym: sn.marked_price for sym, sn in
+                      self._latest_market.items() if sn.marked_price}
+        self.build_mapping(lbank_last, ext_prices,
+                           lbank_mark_prices=lbank_mark)
+        return bool(self.mapping)
+
+    def _external_source_failed(self, name: str, exc: BaseException) -> None:
+        if isinstance(exc, (BybitDrift, BinanceDrift)):
+            log.error("SCHEMA DRIFT on %s: %s", name, exc)
+            self.storage.save_health(name, "schema_drift", str(exc)[:400])
+        else:
+            log.warning("external %s failed: %s -> core mode",
+                        name, fmt_exc(exc))
+            self.storage.save_health(name, "degraded", fmt_exc(exc)[:400])
+
+    def _quality_for(self, ts_ms: int, now_ms: int) -> str:
+        """fresh iff the exchange timestamp is within EXTERNAL_STALENESS_S
+        of now (future timestamps beyond the window are clock skew)."""
+        age_ms = now_ms - ts_ms
+        limit_ms = self.settings.external_staleness_s * 1000
+        return "fresh" if -limit_ms <= age_ms <= limit_ms else "stale"
+
+    def _capped_records(self, exchange: str) -> list[MappingRecord]:
+        """Mapped records for one exchange, highest LBank turnover first,
+        capped at EXTERNAL_MAX_SYMBOLS (0 = no cap)."""
+        records = [r for r in self.mapping.values()
+                   if r.exchange == exchange and r.ext_symbol]
+        records.sort(
+            key=lambda r: (self._latest_market.get(r.lbank_symbol).turnover_24h
+                           if self._latest_market.get(r.lbank_symbol)
+                           else 0.0) or 0.0,
+            reverse=True)
+        cap = self.settings.external_max_symbols
+        return records[:cap] if cap > 0 else records
+
     async def poll_external(self) -> bool:
-        """Fetch fresh external OI/funding/prices. Returns True if fresh data
-        arrived (mode -> core+external_OI); on any failure degrade to core."""
+        """Fetch fresh external OI/funding/prices from all sources in
+        parallel (per-source failure isolation). Returns True if FRESH
+        data arrived (mode -> core+external_OI); stale-only or failed
+        polls degrade to core. Stale rows are stored flagged
+        quality='stale' for audit and excluded from divergence."""
         if not self.settings.external_enable or not self.mapping:
             self._set_mode("core", "external disabled or mapping empty")
             return False
-        by_exchange: dict[str, list[str]] = {}
-        for rec in self.mapping.values():
-            by_exchange.setdefault(rec.exchange, []).append(rec.ext_symbol or "")
-        fresh_any = False
+        jobs = []
         for name, source in self.ext_sources.items():
-            ext_symbols = [s for s in by_exchange.get(name, []) if s]
-            if not ext_symbols:
-                continue
-            try:
-                oi_map, fund_map, price_map = \
-                    await source.fetch_latest_oi_funding_prices(ext_symbols)  # type: ignore[attr-defined]
-            except (BybitDrift, BinanceDrift) as drift:  # schema drift = loud alert
-                log.error("SCHEMA DRIFT on %s: %s", name, drift)
-                self.storage.save_health(name, "schema_drift", str(drift)[:400])
-                continue
-            except Exception as exc:  # noqa: BLE001 - graceful degradation
-                log.warning("external %s failed: %s -> core mode", name, fmt_exc(exc))
-                self.storage.save_health(name, "degraded", fmt_exc(exc)[:400])
-                continue
-            self._store_external(name, oi_map, fund_map)
-            self._divergence_check(name, price_map)
-            self.storage.save_health(name, "ok",
-                                     f"oi={len(oi_map)} funding={len(fund_map)}")
-            fresh_any = fresh_any or bool(oi_map)
+            records = self._capped_records(name)
+            if records:
+                jobs.append(self._poll_external_source(name, source, records))
+        if not jobs:
+            self._set_mode("core", "no mapped external symbols")
+            return False
+        results = await asyncio.gather(*jobs, return_exceptions=True)
+        fresh_any = False
+        for result in results:
+            if isinstance(result, BaseException):
+                log.error("external poll task failed: %s", fmt_exc(result))
+            else:
+                fresh_any = fresh_any or bool(result)
         self._set_mode("core+external_OI" if fresh_any else "core",
-                       "external" if fresh_any else "external unavailable")
+                       "external" if fresh_any else "external unavailable/stale")
         return fresh_any
+
+    async def _poll_external_source(self, name: str, source: object,
+                                    records: list[MappingRecord]) -> bool:
+        ext_symbols = [r.ext_symbol or "" for r in records]
+        try:
+            oi_map, fund_map, price_map = \
+                await source.fetch_latest_oi_funding_prices(ext_symbols)  # type: ignore[attr-defined]
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - graceful degradation
+            self._external_source_failed(name, exc)
+            return False
+        now_ms = int(time.time() * 1000)
+        fresh_oi, stale_oi = self._store_external(name, oi_map, fund_map,
+                                                  now_ms)
+        self._divergence_check(name, price_map, now_ms)
+        self.storage.save_health(
+            name, "ok" if fresh_oi else "stale",
+            f"oi={len(oi_map)} fresh={fresh_oi} stale={stale_oi} "
+            f"funding={len(fund_map)} symbols={len(ext_symbols)}")
+        return fresh_oi > 0
 
     def _store_external(self, exchange: str,
                         oi_map: dict[str, ExtOIPoint],
-                        fund_map: dict[str, ExtFundingPoint]) -> None:
-        import dataclasses
-
+                        fund_map: dict[str, ExtFundingPoint],
+                        now_ms: int) -> tuple[int, int]:
+        """Label + quality-stamp + store. Returns (fresh_oi, stale_oi)."""
+        by_ext = {r.ext_symbol: r for r in self.mapping.values()
+                  if r.exchange == exchange and r.ext_symbol}
         labeled_oi = []
+        fresh = stale = 0
         for oi in oi_map.values():
-            rec = self._find_record(exchange, oi.symbol_ext)
+            rec = by_ext.get(oi.symbol_ext)
+            quality = self._quality_for(oi.ts_ms, now_ms)
+            if quality == "fresh":
+                fresh += 1
+            else:
+                stale += 1
             labeled_oi.append(dataclasses.replace(
-                oi, symbol_lbank=rec.lbank_symbol if rec else None))
+                oi, symbol_lbank=rec.lbank_symbol if rec else None,
+                quality=quality))
         labeled_funding = []
         for fu in fund_map.values():
-            rec = self._find_record(exchange, fu.symbol_ext)
+            rec = by_ext.get(fu.symbol_ext)
             labeled_funding.append(dataclasses.replace(
-                fu, symbol_lbank=rec.lbank_symbol if rec else None))
+                fu, symbol_lbank=rec.lbank_symbol if rec else None,
+                quality=self._quality_for(fu.ts_ms, now_ms)))
         self.storage.save_ext_oi(labeled_oi)
         self.storage.save_ext_funding(labeled_funding)
+        return fresh, stale
 
-    def _divergence_check(self, exchange: str, ext_prices: dict[str, float]) -> None:
-        if self._latest_market:
-            latest_lbank = {sym: sn.last_price
-                            for sym, sn in self._latest_market.items()}
-        else:
-            latest_lbank = dict(self.storage.conn.execute(
-                "SELECT symbol, last_price FROM lbank_market "
-                "WHERE ts=(SELECT MAX(ts) FROM lbank_market)").fetchall())
+    def _divergence_check(self, exchange: str,
+                          ext_prices: dict[str, ExtPriceQuote],
+                          now_ms: Optional[int] = None) -> None:
+        """Like-for-like divergence: external 'mark' vs LBank marked
+        price, external 'last' vs LBank last price; external price
+        normalized into LBank contract terms as
+        ext_price / mult_ext * mult_lbank (S2.1 fix). Stale quotes and
+        stale LBank snapshots are excluded."""
+        now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         for rec in self.mapping.values():
             if rec.exchange != exchange or rec.ext_symbol not in ext_prices:
                 continue
-            lb_price = latest_lbank.get(rec.lbank_symbol)
-            ext_price = ext_prices[rec.ext_symbol]
-            if lb_price is None or rec.multiplier <= 0:
+            quote = ext_prices[rec.ext_symbol]
+            if self._quality_for(quote.ts_ms, now_ms) != "fresh":
                 continue
-            normalized_ext = rec.multiplier * ext_price
+            snap = self._latest_market.get(rec.lbank_symbol)
+            if snap is None or self._quality_for(snap.ts_ms, now_ms) != "fresh":
+                continue
+            lb_price = (snap.marked_price if quote.price_type == "mark"
+                        else snap.last_price)
+            if not lb_price or rec.multiplier <= 0 or rec.lbank_multiplier <= 0:
+                continue
+            normalized_ext = quote.price / rec.multiplier * rec.lbank_multiplier
             event = self.divergence.observe(
                 rec.lbank_symbol, exchange, lb_price, normalized_ext)
             if event:
@@ -312,16 +440,51 @@ class Collector:
                     event.pct, event.sustained_s)
 
     def _find_record(self, exchange: str, ext_symbol: str) -> Optional[MappingRecord]:
-        for rec in self.mapping.values():
-            if rec.exchange == exchange and rec.ext_symbol == ext_symbol:
-                return rec
-        return None
+        return self.mapping.get(f"{exchange}|{ext_symbol}") or next(
+            (r for r in self.mapping.values()
+             if r.exchange == exchange and r.ext_symbol == ext_symbol), None)
 
     def _set_mode(self, mode: str, why: str) -> None:
         if mode != self.mode:
             log.info("mode %s -> %s (%s)", self.mode, mode, why)
             self.storage.save_health("mode", mode, why)
             self.mode = mode
+
+    async def _external_cycle(self) -> str:
+        """One external service cycle: mapping refresh if due, then poll.
+        Returns disabled|waiting|ok|degraded for loop pacing."""
+        if not self.settings.external_enable or not self.ext_sources:
+            self._set_mode("core", "external disabled")
+            return "disabled"
+        async with self._external_lock:
+            if not self.mapping or self._mapping_built_mono is None or \
+                    time.monotonic() - self._mapping_built_mono \
+                    >= self.settings.external_mapping_refresh_s:
+                if not await self.refresh_external_mapping(force=True):
+                    return "waiting" if not self._latest_market else "degraded"
+            fresh = await self.poll_external()
+            return "ok" if fresh else "degraded"
+
+    async def _external_loop(self) -> None:
+        """Independent external service task: never blocks market/book
+        loops; failures degrade to core and retry next cycle; clean
+        cancellation on shutdown."""
+        while True:
+            started = time.monotonic()
+            try:
+                status = await self._external_cycle()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.error("external cycle failed: %s", fmt_exc(exc))
+                self.storage.save_health(
+                    "external", "error", fmt_exc(exc)[:400])
+                status = "degraded"
+            elapsed = time.monotonic() - started
+            interval = self.settings.external_poll_interval_s
+            if status == "waiting":
+                interval = min(interval, 5.0)  # retry once market data lands
+            await asyncio.sleep(max(0.01, interval - elapsed))
 
     # ---------- quality bookkeeping ----------
     def _quality_cycle(self) -> None:
@@ -369,7 +532,12 @@ class Collector:
         stats: dict[str, int] = {}
         stats["market"] = await self.poll_market()
         stats["orderbook"] = await self.poll_one_book()
-        await self.poll_external()
+        if self.settings.external_enable and self.ext_sources:
+            # --once must build the mapping itself (S2.1); previously
+            # poll_external always saw an empty mapping and stayed core.
+            await self._external_cycle()
+        else:
+            await self.poll_external()
         self._quality_cycle()
         self.storage.save_health("lbank.cycle", "ok", "heartbeat")
         return stats
@@ -429,8 +597,25 @@ class Collector:
             await asyncio.sleep(0.01)
 
     async def run_forever(self) -> None:
+        """Market + book loops, plus the independent external service
+        task when enabled. Cancellation (Ctrl-C / task cancel) stops all
+        loops cleanly; a crashing loop cancels the rest instead of
+        leaving a half-running collector."""
         await self.refresh_symbols()
-        await asyncio.gather(self._market_loop(), self._book_loop())
+        tasks = [asyncio.create_task(self._market_loop(), name="market"),
+                 asyncio.create_task(self._book_loop(), name="orderbook")]
+        if self.settings.external_enable and self.ext_sources:
+            self._external_task = asyncio.create_task(
+                self._external_loop(), name="external")
+            tasks.append(self._external_task)
+        else:
+            self._set_mode("core", "external disabled")
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def build_collector(settings: Optional[Settings] = None) -> Collector:

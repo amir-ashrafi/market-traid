@@ -95,7 +95,13 @@ class OrderBookSnapshot:
 
 @dataclass(frozen=True)
 class ExtOIPoint:
-    """External reference OI — NOT LBank data."""
+    """External reference OI — NOT LBank data.
+
+    ``ts_ms`` is the exchange timestamp (epoch ms); ``recv_ts_ms`` is when
+    the response arrived locally. ``quality`` is 'fresh' or 'stale' as
+    judged against EXTERNAL_STALENESS_S at ingest ('legacy_unknown' for
+    rows stored before S2.1). Stale points are kept for audit but must be
+    excluded from divergence/features."""
     exchange: str
     symbol_ext: str
     symbol_lbank: Optional[str]
@@ -103,16 +109,36 @@ class ExtOIPoint:
     oi: float
     oi_value: Optional[float]
     interval: str
+    recv_ts_ms: Optional[int] = None
+    quality: str = "fresh"
 
 
 @dataclass(frozen=True)
 class ExtFundingPoint:
-    """External reference funding — NOT LBank data."""
+    """External reference funding — NOT LBank data. See ExtOIPoint for
+    the ts_ms / recv_ts_ms / quality semantics."""
     exchange: str
     symbol_ext: str
     symbol_lbank: Optional[str]
     ts_ms: int
     rate: Optional[float]
+    recv_ts_ms: Optional[int] = None
+    quality: str = "fresh"
+
+
+@dataclass(frozen=True)
+class ExtPriceQuote:
+    """External reference price — NOT LBank data.
+
+    ``price_type`` is explicit ('last' for Bybit tickers, 'mark' for
+    Binance premiumIndex) so divergence/mapping comparisons are always
+    like-for-like against the matching LBank price field."""
+    exchange: str
+    symbol_ext: str
+    price: float
+    price_type: str  # last | mark
+    ts_ms: int
+    recv_ts_ms: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -122,7 +148,13 @@ class MappingRecord:
     status: str  # mapped | unmapped
     ext_symbol: Optional[str] = None
     base: Optional[str] = None
+    # multiplier is the EXTERNAL symbol's contract multiplier;
+    # lbank_multiplier is the LBank symbol's. Normalizing an external
+    # price into LBank contract terms is ext_price / multiplier *
+    # lbank_multiplier (S2.1 divergence fix).
     multiplier: float = 1.0
+    lbank_multiplier: float = 1.0
+    ext_price_type: Optional[str] = None  # last | mark (like-for-like)
     price_check_pct: Optional[float] = None
     reason: Optional[str] = None
 

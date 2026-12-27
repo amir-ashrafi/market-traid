@@ -23,6 +23,20 @@ SESSION_GAP_S = 600.0  # split collection runs at gaps > 10 min
 TABLES = ("lbank_market", "lbank_orderbook", "lbank_funding")
 
 
+def _exists(storage, table: str) -> bool:
+    return storage.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,)).fetchone() is not None
+
+
+def _fetchone_or(storage, table: str, sql: str, default):
+    """fetchone() when the table exists, else a default row (read-only
+    report on a legacy/minimal DB must not crash or migrate)."""
+    if not _exists(storage, table):
+        return default
+    return storage.conn.execute(sql).fetchone()
+
+
 def _fmt_ts(ms: int | None) -> str:
     if not ms:
         return "—"
@@ -47,15 +61,18 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
     from data.storage import Storage
 
     s = settings or get_settings()
-    storage = Storage(db_path)
+    # S2.1: truly read-only — mode=ro URI, no schema, no migrations,
+    # no writes of any kind (previously Storage() could migrate the DB).
+    storage = Storage(db_path, read_only=True)
     try:
         counts = storage.row_counts()
         lines = ["=" * 60, "DATA-QUALITY + MAPPING REPORT (offline, from DB)",
                  f"DB file: {db_path.resolve()}", "=" * 60]
 
         # ------------------------------------------------------- sessions --
-        sessions = detect_sessions(storage.conn, "lbank_market",
-                                   gap_s=SESSION_GAP_S)
+        sessions = (detect_sessions(storage.conn, "lbank_market",
+                                    gap_s=SESSION_GAP_S)
+                    if _exists(storage, "lbank_market") else [])
         latest = sessions[-1] if sessions else None
         lines += ["", f"Collection sessions (split at gaps > "
                   f"{SESSION_GAP_S / 60:.0f} min, from lbank_market batches):"]
@@ -94,6 +111,8 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
                          f"{_fmt_ts(latest.end_ms)} "
                          f"(span {_fmt_dur(latest.duration_s)})")
             for table in TABLES:
+                if not _exists(storage, table):
+                    continue
                 n = storage.conn.execute(
                     f"SELECT COUNT(*) FROM {table} WHERE ts BETWEEN ? AND ?",
                     (latest.start_ms, latest.end_ms)).fetchone()[0]
@@ -114,6 +133,8 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
             lines += ["", "Gap summary (latest session only; flag when > "
                       f"{s.gap_multiplier}x expected):"]
             for table in ("lbank_market", "lbank_orderbook"):
+                if not _exists(storage, table):
+                    continue
                 expected = expected_interval_s(table, s)
                 valid_only = table == "lbank_orderbook"
                 gaps = detect_gaps(storage.conn, table, expected,
@@ -224,6 +245,9 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
         lines += ["", "Duplicates (defensive check, whole DB; inserts are "
                   "UNIQUE-guarded):"]
         for table in ("lbank_market", "lbank_orderbook"):
+            if not _exists(storage, table):
+                lines.append(f"  {table}: (table missing)")
+                continue
             dup = duplicates_in_table(storage.conn, table)
             total_rows = counts.get(table, 0)
             rate_dup = dup / total_rows if total_rows else 0.0
@@ -239,27 +263,31 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
             lines.append(f"  total={validity['total']}  "
                          f"valid={validity['valid']}  "
                          f"invalid={validity['invalid']}")
-        empty_rows = storage.conn.execute(
+        empty_rows = _fetchone_or(
+            storage, "data_quality",
             "SELECT COUNT(*), MAX(value) FROM data_quality "
-            "WHERE component='lbank.orderbook' AND metric='empty_payload'"
-        ).fetchone()
-        consec = storage.conn.execute(
+            "WHERE component='lbank.orderbook' AND metric='empty_payload'",
+            (0, None))
+        consec = _fetchone_or(
+            storage, "data_quality",
             "SELECT MAX(value) FROM data_quality "
-            "WHERE component='lbank.orderbook' AND metric='consecutive_empty'"
-        ).fetchone()
+            "WHERE component='lbank.orderbook' AND metric='consecutive_empty'",
+            (None,))
         if empty_rows and empty_rows[0]:
             lines.append(f"  empty books skipped (not stored): {empty_rows[0]}"
                          f"  (max consecutive: {int(consec[0]) if consec[0] else 0})")
-        invalid_rows = storage.conn.execute(
+        invalid_rows = _fetchone_or(
+            storage, "data_quality",
             "SELECT COUNT(*) FROM data_quality "
-            "WHERE component='lbank.orderbook' AND metric='invalid_book'"
-        ).fetchone()
+            "WHERE component='lbank.orderbook' AND metric='invalid_book'",
+            (0,))
         if invalid_rows and invalid_rows[0]:
             lines.append(f"  sanity-rejected books (not stored): {invalid_rows[0]}")
-        paused = storage.conn.execute(
+        paused = _fetchone_or(
+            storage, "collector_health",
             "SELECT COUNT(*), MAX(ts) FROM collector_health "
-            "WHERE source='lbank.orderbook' AND status='paused'"
-        ).fetchone()
+            "WHERE source='lbank.orderbook' AND status='paused'",
+            (0, None))
         if paused and paused[0]:
             lines.append(f"  ** BOOK LOOP PAUSED {paused[0]}x "
                          f"(last ts={paused[1]}) — 5+ consecutive empty/invalid "
@@ -274,10 +302,10 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
                 lines.append("  (no data yet)")
             cat_totals: dict[str, int] = {}
             for symbol, n in rows:
-                cat = classify(symbol)
+                cat = classify(symbol, s.category_overrides)
                 cat_totals[cat] = cat_totals.get(cat, 0) + n
             for symbol, n in rows[:50]:
-                lines.append(f"  {symbol:24s} {n:>8d}  [{classify(symbol)}]")
+                lines.append(f"  {symbol:24s} {n:>8d}  [{classify(symbol, s.category_overrides)}]")
             if len(rows) > 50:
                 lines.append(f"  ... and {len(rows) - 50} more")
             lines.append(f"  category totals: " +
@@ -292,7 +320,7 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
                 f"  {component}.{metric}: n={count} avg={avg:.3g} "
                 f"min={lo:.3g} max={hi:.3g}")
 
-        lines += ["", "Mapping coverage (per exchange):"]
+        lines += ["", "Mapping coverage (latest run per exchange):"]
         coverage = storage.mapping_coverage()
         if not coverage:
             lines.append("  (no mapping rows yet)")
@@ -308,6 +336,7 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
         if len(unmapped) > 50:
             lines.append(f"  ... and {len(unmapped) - 50} more")
 
+        lines += _external_summary(storage)
         lines += ["", "NOTE: ext_* tables are 'external reference — NOT LBank data'.",
                   "NOTE: per-symbol order-book cadence ~= deep_book_symbols / "
                   "(request rate - market bulk share); book confirmations lag "
@@ -335,7 +364,10 @@ def _per_cycle_analysis(storage, session, counts, settings) -> list[str]:
         ") WHERE c < ?", (session.start_ms, session.end_ms, batches)).fetchone()[0]
 
     missing: list[tuple[str, int | None, int]] = []
-    if instruments:
+    symbol_cols = [r[1] for r in conn.execute(
+        "PRAGMA table_info(lbank_symbols)")] if _exists(
+            storage, "lbank_symbols") else []
+    if instruments and "need_suspend" in symbol_cols:
         missing = [(r[0], r[1], r[2]) for r in conn.execute(
             "SELECT s.symbol, MAX(m.ts), COALESCE(s.need_suspend, 0) "
             "FROM lbank_symbols s "
@@ -391,6 +423,9 @@ def _missing_metric(storage) -> list[str]:
     """Recent per-cycle 'symbols missing vs previous cycle' events."""
     conn = storage.conn
     out = ["", "Symbols missing vs previous cycle (recorded every cycle):"]
+    if not _exists(storage, "data_quality"):
+        out.append("  (no data-quality rows yet)")
+        return out
     rows = conn.execute(
         "SELECT ts, value, detail FROM data_quality "
         "WHERE metric='symbols_missing_vs_prev' AND value > 0 "
@@ -411,6 +446,8 @@ def _missing_metric(storage) -> list[str]:
 
 
 def _cycle_stats(storage) -> tuple[int, int]:
+    if not _exists(storage, "collector_health"):
+        return 0, 0
     rows = storage.conn.execute(
         "SELECT status, COUNT(*) FROM collector_health "
         "WHERE source='lbank.cycle' GROUP BY status").fetchall()
@@ -421,6 +458,8 @@ def _cycle_stats(storage) -> tuple[int, int]:
 
 def _failed_cycles(storage) -> list[tuple[str, int, str]]:
     """Group cycle errors by detail (error type); show sample timestamps."""
+    if not _exists(storage, "collector_health"):
+        return []
     rows = storage.conn.execute(
         "SELECT detail, COUNT(*), MIN(ts), MAX(ts) FROM collector_health "
         "WHERE source='lbank.cycle' AND status='error' "
@@ -440,8 +479,11 @@ def _gap_causes(storage, gaps, expected_s: float) -> dict[str, int]:
     """Classify gaps: 'error' = overlaps a recorded error heartbeat;
     'downtime' = > 10x expected (long outage, no error row recorded);
     'routine' = everything else."""
-    err_ts = [r[0] for r in storage.conn.execute(
-        "SELECT ts FROM collector_health WHERE status='error'").fetchall()]
+    if not _exists(storage, "collector_health"):
+        err_ts = []
+    else:
+        err_ts = [r[0] for r in storage.conn.execute(
+            "SELECT ts FROM collector_health WHERE status='error'").fetchall()]
     causes = {"routine": 0, "downtime": 0, "error": 0}
     for g in gaps:
         if any(g.from_ts_ms <= t <= g.to_ts_ms for t in err_ts):
@@ -462,3 +504,35 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def _external_summary(storage) -> list[str]:
+    """External reference status: counts by source/quality. Stale rows are
+    kept for audit but excluded from divergence/features (S2.1)."""
+    out = ["", "External reference (NOT LBank data; fixture-tested only, "
+           "not live-verified):"]
+    conn = storage.conn
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ext_oi'"
+    ).fetchone()
+    if not exists:
+        out.append("  (no external tables yet)")
+        return out
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(ext_oi)")]
+    if "quality" in cols:
+        rows = conn.execute(
+            "SELECT exchange, quality, COUNT(*), MAX(ts), MAX(recv_ts) "
+            "FROM ext_oi GROUP BY exchange, quality "
+            "ORDER BY exchange, quality").fetchall()
+    else:  # pre-S2.1 schema read read-only: no quality metadata stored
+        rows = [(ex, "legacy_unknown", n, mx, None) for ex, n, mx in
+                conn.execute(
+                    "SELECT exchange, COUNT(*), MAX(ts) FROM ext_oi "
+                    "GROUP BY exchange ORDER BY exchange").fetchall()]
+    if not rows:
+        out.append("  (no external OI rows; layer disabled or degraded)")
+    for exchange, quality, n, max_ts, max_recv in rows:
+        out.append(f"  {exchange} OI quality={quality}: {n} rows, "
+                   f"latest ts={_fmt_ts(max_ts)}, "
+                   f"latest recv={_fmt_ts(max_recv)}")
+    return out

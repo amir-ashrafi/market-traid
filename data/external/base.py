@@ -16,7 +16,8 @@ from typing import Optional, Protocol, Sequence
 import httpx
 
 from config.settings import Settings
-from data.models import ExtFundingPoint, ExtOIPoint, MappingRecord
+from data.models import (ExtFundingPoint, ExtOIPoint, ExtPriceQuote,
+                         MappingRecord)
 from data.resilience import (  # noqa: F401  (re-exported for compatibility)
     CircuitOpenError,
     ResilientHttpClient,
@@ -63,9 +64,17 @@ class ExternalSource(abc.ABC):
     @abc.abstractmethod
     async def fetch_latest_oi_funding_prices(
         self, ext_symbols: Sequence[str]
-    ) -> tuple[dict[str, ExtOIPoint], dict[str, ExtFundingPoint], dict[str, float]]:
-        """Current OI + funding + last/mark price per symbol (batched when the
-        API allows)."""
+    ) -> tuple[dict[str, ExtOIPoint], dict[str, ExtFundingPoint],
+               dict[str, ExtPriceQuote]]:
+        """Current OI + funding + price quote per symbol. Bulk endpoints
+        are used wherever the API allows (S2.1); the quote carries an
+        explicit price_type ('last' | 'mark') for like-for-like checks."""
+
+    @abc.abstractmethod
+    async def fetch_price_universe(self) -> dict[str, ExtPriceQuote]:
+        """Bulk price quotes for the whole listed universe (one request),
+        used to build/refresh the symbol mapping. External reference —
+        NOT LBank data."""
 
     async def aclose(self) -> None:  # pragma: no cover - default no-op
         return None

@@ -133,6 +133,26 @@ class Settings:
     external_staleness_s: float = field(
         default_factory=lambda: _env_float("EXTERNAL_STALENESS_S", 90.0)
     )
+    # S2.1 external service loop cadence. OI snapshots are polled on this
+    # interval in --loop; the symbol mapping is rebuilt on the slower
+    # refresh interval (and immediately when empty).
+    external_poll_interval_s: float = field(
+        default_factory=lambda: _env_float("EXTERNAL_POLL_INTERVAL_S", 60.0)
+    )
+    external_mapping_refresh_s: float = field(
+        default_factory=lambda: _env_float("EXTERNAL_MAPPING_REFRESH_S", 3600.0)
+    )
+    # Cap external polling to the highest-turnover mapped symbols per
+    # exchange (Binance current OI is one request per symbol, so polling
+    # hundreds of symbols at 1 req/s would take many minutes). 0 = no cap.
+    external_max_symbols: int = field(
+        default_factory=lambda: _env_int("EXTERNAL_MAX_SYMBOLS", 100)
+    )
+    # Category overrides, e.g. CATEGORY_OVERRIDES="GAS=crypto,FOO=stock".
+    # Applied by data/categories.py on top of the built-in lists.
+    category_overrides: str = field(
+        default_factory=lambda: _env_str("CATEGORY_OVERRIDES", "")
+    )
     bybit_rate_limit_s: float = field(default_factory=lambda: _env_float("BYBIT_RATE_LIMIT_S", 1.0))
     binance_rate_limit_s: float = field(
         default_factory=lambda: _env_float("BINANCE_RATE_LIMIT_S", 1.0)
@@ -195,6 +215,21 @@ class Settings:
         check(0 <= self.http_max_retries <= 10,
               "HTTP_MAX_RETRIES must be in [0, 10]")
         check(self.external_staleness_s > 0, "EXTERNAL_STALENESS_S must be > 0")
+        check(self.external_poll_interval_s > 0,
+              "EXTERNAL_POLL_INTERVAL_S must be > 0")
+        check(self.external_mapping_refresh_s > 0,
+              "EXTERNAL_MAPPING_REFRESH_S must be > 0")
+        check(self.external_max_symbols >= 0,
+              "EXTERNAL_MAX_SYMBOLS must be >= 0 (0 = no cap)")
+        for part in self.category_overrides.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            base, sep, cat = part.partition("=")
+            check(bool(sep) and bool(base.strip())
+                  and cat.strip().lower() in ("crypto", "stock", "commodity"),
+                  f"CATEGORY_OVERRIDES entry {part!r} must look like "
+                  "BASE=crypto|stock|commodity")
         check(self.bybit_rate_limit_s >= 0, "BYBIT_RATE_LIMIT_S must be >= 0")
         check(self.binance_rate_limit_s >= 0, "BINANCE_RATE_LIMIT_S must be >= 0")
         check(0.0 < self.mapping_price_tolerance < 1.0,

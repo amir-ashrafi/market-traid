@@ -34,12 +34,12 @@ def main() -> int:
     async def _run() -> int:
         collector = await build_collector(settings)
         try:
-            await collector.refresh_symbols()
             if args.once:
+                await collector.refresh_symbols()
                 stats = await collector.run_once()
                 print(stats, f"mode={collector.mode}")
             else:
-                await collector.run_forever()
+                await collector.run_forever()  # refreshes symbols itself
         finally:
             await collector.lbank.aclose()
             for src in collector.ext_sources.values():

@@ -32,7 +32,8 @@ def test_parse_tickers_fixture():
     oi, funding, prices = parse_tickers(body, 1794753630000)
     assert oi["BTCUSDT"].oi == 52000.5
     assert funding["BTCUSDT"].rate == 0.0001
-    assert prices["BTCUSDT"] == 64750.10
+    assert prices["BTCUSDT"].price == 64750.10
+    assert prices["BTCUSDT"].price_type == "last"
     assert oi["1000PEPEUSDT"].oi == 987654321.0
     # external reference labeling rule: exchange name always present
     assert all(p.exchange == "bybit" for p in oi.values())

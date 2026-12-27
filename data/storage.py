@@ -75,8 +75,23 @@ CREATE TABLE IF NOT EXISTS collector_health (
 
 
 class Storage:
-    def __init__(self, path: Path | str) -> None:
+    def __init__(self, path: Path | str, read_only: bool = False) -> None:
+        """read_only=True (report.py, S2.1): opens the DB via a mode=ro URI
+        + PRAGMA query_only, creates nothing, runs NO schema/migrations,
+        and every write path raises. The file must already exist."""
         self.path = Path(path)
+        self.read_only = read_only
+        self._txn_depth = 0
+        self._funding_cache: dict[str, Optional[tuple[int, Optional[float],
+                                                     Optional[float]]]] = {}
+        if read_only:
+            if not self.path.exists():
+                raise FileNotFoundError(f"database not found: {self.path}")
+            self.conn = sqlite3.connect(
+                f"file:{self.path.resolve()}?mode=ro", uri=True)
+            self.conn.execute("PRAGMA query_only=ON")
+            self.conn.execute("PRAGMA busy_timeout=5000")
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.path))
         # WAL + NORMAL sync: fast batch writes, safe against process crash
@@ -88,13 +103,12 @@ class Storage:
         self._migrate_orderbook_is_valid()
         self._migrate_symbols_need_suspend()
         self._migrate_timestamp_columns()
+        self._migrate_external_metadata()
         self._create_s2_indexes_and_views()
         self.conn.commit()
-        self._txn_depth = 0
         # Latest stored funding row per symbol: change-only inserts + 1/h
-        # heartbeat. Loaded lazily from the DB (works after a restart).
-        self._funding_cache: dict[str, Optional[tuple[int, Optional[float],
-                                                     Optional[float]]]] = {}
+        # heartbeat. Loaded lazily from the DB (works after a restart);
+        # the cache dict itself is initialized at the top of __init__.
 
     def _migrate_symbols_need_suspend(self) -> None:
         """One-time migration: persist the raw needSuspend flag so
@@ -138,6 +152,33 @@ class Storage:
                     f"ALTER TABLE {table} ADD COLUMN ts_quality TEXT "
                     "NOT NULL DEFAULT 'request_start'")
 
+    def _migrate_external_metadata(self) -> None:
+        """S2.1: external rows keep source/staleness/quality metadata and
+        mapping rows keep both multipliers + the external price type.
+        Legacy external rows are marked quality='legacy_unknown' with
+        recv_ts=NULL; nothing is deleted."""
+        def cols(table: str) -> list[str]:
+            return [r[1] for r in self.conn.execute(
+                f"PRAGMA table_info({table})").fetchall()]
+
+        for table in ("ext_oi", "ext_funding"):
+            existing = cols(table)
+            if "recv_ts" not in existing:
+                self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN recv_ts INTEGER")
+            if "quality" not in existing:
+                self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN quality TEXT "
+                    "NOT NULL DEFAULT 'legacy_unknown'")
+        existing = cols("symbol_mapping")
+        if "lbank_multiplier" not in existing:
+            self.conn.execute(
+                "ALTER TABLE symbol_mapping "
+                "ADD COLUMN lbank_multiplier REAL NOT NULL DEFAULT 1.0")
+        if "ext_price_type" not in existing:
+            self.conn.execute(
+                "ALTER TABLE symbol_mapping ADD COLUMN ext_price_type TEXT")
+
     def _create_s2_indexes_and_views(self) -> None:
         """Indexes for latest-batch / per-symbol / valid-only queries, and
         safe VIEWs so legacy invalid rows cannot contaminate default reads:
@@ -154,6 +195,12 @@ class Storage:
             ON data_quality(component, metric, ts);
         CREATE INDEX IF NOT EXISTS idx_collector_health_source_ts
             ON collector_health(source, ts);
+        CREATE INDEX IF NOT EXISTS idx_ext_funding_symbol_ts
+            ON ext_funding(exchange, symbol_ext, ts);
+        CREATE INDEX IF NOT EXISTS idx_symbol_mapping_exchange_ts
+            ON symbol_mapping(exchange, created_ts);
+        CREATE INDEX IF NOT EXISTS idx_divergence_ts
+            ON divergence_events(ts);
         CREATE VIEW IF NOT EXISTS lbank_orderbook_valid AS
             SELECT * FROM lbank_orderbook WHERE is_valid=1;
         CREATE VIEW IF NOT EXISTS lbank_market_recv AS
@@ -164,6 +211,8 @@ class Storage:
     def _write_txn(self) -> Iterator[None]:
         """Re-entrant write transaction: nested save_* calls join the outer
         transaction, so one collector cycle commits exactly once."""
+        if self.read_only:
+            raise RuntimeError("storage opened read-only; writes forbidden")
         if self._txn_depth > 0:
             self._txn_depth += 1
             try:
@@ -290,6 +339,14 @@ class Storage:
     def orderbook_validity(self) -> dict[str, int]:
         """Row split for the legacy invalid-book migration: rows are kept,
         never deleted; analysis must use is_valid=1 only."""
+        if not self._table_exists("lbank_orderbook"):
+            return {"total": 0, "valid": 0, "invalid": 0}
+        cols = [r[1] for r in self.conn.execute(
+            "PRAGMA table_info(lbank_orderbook)").fetchall()]
+        if "is_valid" not in cols:
+            total = self.conn.execute(
+                "SELECT COUNT(*) FROM lbank_orderbook").fetchone()[0]
+            return {"total": total, "valid": total, "invalid": 0}
         total, valid = self.conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(is_valid),0) "
             "FROM lbank_orderbook").fetchone()
@@ -340,24 +397,35 @@ class Storage:
     # --- external reference data (always labeled) ---
     def save_ext_oi(self, points: Iterable[ExtOIPoint]) -> None:
         rows = [(p.ts_ms, p.exchange, p.symbol_ext, p.symbol_lbank, p.oi,
-                 p.oi_value, p.interval, EXTERNAL_LABEL) for p in points]
+                 p.oi_value, p.interval, EXTERNAL_LABEL, p.recv_ts_ms,
+                 p.quality) for p in points]
         with self._write_txn():
-            self.conn.executemany("INSERT INTO ext_oi VALUES (?,?,?,?,?,?,?,?)", rows)
+            self.conn.executemany(
+                "INSERT INTO ext_oi (ts, exchange, symbol_ext, symbol_lbank, "
+                "oi, oi_value, interval, label, recv_ts, quality) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
 
     def save_ext_funding(self, points: Iterable[ExtFundingPoint]) -> None:
         rows = [(p.ts_ms, p.exchange, p.symbol_ext, p.symbol_lbank, p.rate,
-                 EXTERNAL_LABEL) for p in points]
+                 EXTERNAL_LABEL, p.recv_ts_ms, p.quality) for p in points]
         with self._write_txn():
-            self.conn.executemany("INSERT INTO ext_funding VALUES (?,?,?,?,?,?)", rows)
+            self.conn.executemany(
+                "INSERT INTO ext_funding (ts, exchange, symbol_ext, "
+                "symbol_lbank, rate, label, recv_ts, quality) "
+                "VALUES (?,?,?,?,?,?,?,?)", rows)
 
     # --- mapping / divergence / health / quality ---
     def save_mapping(self, records: Iterable[MappingRecord], ts: Optional[int] = None) -> None:
         ts = ts or int(time.time() * 1000)
         rows = [(ts, r.lbank_symbol, r.exchange, r.status, r.ext_symbol, r.base,
-                 r.multiplier, r.price_check_pct, r.reason) for r in records]
+                 r.multiplier, r.price_check_pct, r.reason,
+                 r.lbank_multiplier, r.ext_price_type) for r in records]
         with self._write_txn():
             self.conn.executemany(
-                "INSERT INTO symbol_mapping VALUES (?,?,?,?,?,?,?,?,?)", rows)
+                "INSERT INTO symbol_mapping (created_ts, lbank_symbol, "
+                "exchange, status, ext_symbol, base, multiplier, "
+                "price_check_pct, reason, lbank_multiplier, ext_price_type) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
 
     def save_divergence(self, ts: int, symbol_lbank: str, exchange: str,
                         pct: float, sustained_s: float) -> None:
@@ -395,29 +463,54 @@ class Storage:
                 "INSERT INTO collector_health VALUES (?,?,?,?)", (ts, source, status, detail))
 
     # --- reporting queries ---
+    def _table_exists(self, table: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table,)).fetchone() is not None
+
     def mapping_coverage(self, exchange: Optional[str] = None) -> dict[str, float]:
+        """Coverage of the LATEST mapping run per exchange (S2.1: older
+        runs no longer dilute the average)."""
+        if not self._table_exists("symbol_mapping"):
+            return {}
+        sql = (
+            "SELECT m.exchange, "
+            "AVG(CASE WHEN m.status='mapped' THEN 1.0 ELSE 0.0 END) "
+            "FROM symbol_mapping m "
+            "JOIN (SELECT exchange, MAX(created_ts) AS latest "
+            "      FROM symbol_mapping GROUP BY exchange) t "
+            "  ON t.exchange = m.exchange AND m.created_ts = t.latest ")
         if exchange:
             rows = self.conn.execute(
-                "SELECT exchange, AVG(CASE WHEN status='mapped' THEN 1.0 ELSE 0.0 END) "
-                "FROM symbol_mapping WHERE exchange=? GROUP BY exchange",
+                sql + "WHERE m.exchange=? GROUP BY m.exchange",
                 (exchange,)).fetchall()
-            return dict(rows)
-        rows = self.conn.execute(
-            "SELECT exchange, AVG(CASE WHEN status='mapped' THEN 1.0 ELSE 0.0 END) "
-            "FROM symbol_mapping GROUP BY exchange").fetchall()
-        return dict(rows)
+        else:
+            rows = self.conn.execute(
+                sql + "GROUP BY m.exchange").fetchall()
+        return {ex: float(cov) for ex, cov in rows}
 
     def unmapped_symbols(self, exchange: Optional[str] = None) -> list[tuple]:
+        """Unmapped symbols from the latest mapping run per exchange."""
+        if not self._table_exists("symbol_mapping"):
+            return []
+        base = (
+            "FROM symbol_mapping m "
+            "JOIN (SELECT exchange, MAX(created_ts) AS latest "
+            "      FROM symbol_mapping GROUP BY exchange) t "
+            "  ON t.exchange = m.exchange AND m.created_ts = t.latest "
+            "WHERE m.status='unmapped' ")
         if exchange:
             return self.conn.execute(
-                "SELECT lbank_symbol, reason FROM symbol_mapping "
-                "WHERE status='unmapped' AND exchange=? ORDER BY lbank_symbol",
+                "SELECT m.lbank_symbol, m.reason " + base
+                + "AND m.exchange=? ORDER BY m.lbank_symbol",
                 (exchange,)).fetchall()
         return self.conn.execute(
-            "SELECT exchange, lbank_symbol, reason FROM symbol_mapping "
-            "WHERE status='unmapped' ORDER BY exchange, lbank_symbol").fetchall()
+            "SELECT m.exchange, m.lbank_symbol, m.reason " + base
+            + "ORDER BY m.exchange, m.lbank_symbol").fetchall()
 
     def data_quality_summary(self) -> list[tuple]:
+        if not self._table_exists("data_quality"):
+            return []
         return self.conn.execute(
             "SELECT component, metric, COUNT(*), AVG(value), MIN(value), MAX(value) "
             "FROM data_quality GROUP BY component, metric ORDER BY component, metric"
@@ -425,7 +518,12 @@ class Storage:
 
     def snapshots_per_symbol(self, table: str) -> list[tuple[str, int]]:
         assert table in ("lbank_market", "lbank_orderbook")
-        where = "WHERE is_valid=1" if table == "lbank_orderbook" else ""
+        if not self._table_exists(table):
+            return []
+        cols = [r[1] for r in self.conn.execute(
+            f"PRAGMA table_info({table})").fetchall()]
+        where = ("WHERE is_valid=1"
+                 if table == "lbank_orderbook" and "is_valid" in cols else "")
         return self.conn.execute(
             f"SELECT symbol, COUNT(*) FROM {table} {where} "
             "GROUP BY symbol ORDER BY symbol"
@@ -433,6 +531,8 @@ class Storage:
 
     def time_span_ms(self, table: str = "lbank_market") -> tuple[int, int] | None:
         assert table in ("lbank_market", "lbank_orderbook", "lbank_funding")
+        if not self._table_exists(table):
+            return None
         row = self.conn.execute(
             f"SELECT MIN(ts), MAX(ts) FROM {table}").fetchone()
         if row and row[0] is not None and row[1] is not None:
@@ -444,6 +544,7 @@ class Storage:
         for table in ("lbank_symbols", "lbank_market", "lbank_orderbook",
                       "lbank_funding", "ext_oi", "ext_funding", "symbol_mapping",
                       "divergence_events", "data_quality", "collector_health"):
-            out[table] = self.conn.execute(
+            out[table] = (self.conn.execute(
                 f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                if self._table_exists(table) else 0)
         return out

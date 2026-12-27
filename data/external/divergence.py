@@ -2,6 +2,10 @@
 
 Flags a symbol when |p_lbank - p_ext| / p_ext >= threshold (default 1%)
 persistently for >= sustain window (default 60s). Configurable in settings.
+
+S2.1: observations separated by more than ``max_gap_s`` (wired to
+EXTERNAL_STALENESS_S) do NOT count as sustained — a sample an hour after
+the previous one starts a fresh window instead of completing it.
 """
 from __future__ import annotations
 
@@ -21,9 +25,12 @@ class DivergenceEvent:
 
 class DivergenceTracker:
     def __init__(self, threshold: float, sustain_s: float,
-                 clock: Optional[time.Clock] = None) -> None:
+                 clock: Optional[time.Clock] = None,
+                 max_gap_s: Optional[float] = None) -> None:
         self.threshold = threshold
         self.sustain_s = sustain_s
+        # default: gaps longer than the sustain window itself break it
+        self.max_gap_s = sustain_s if max_gap_s is None else max_gap_s
         self._clock = clock or time.monotonic
         self._window: dict[tuple[str, str], list[tuple[float, float]]] = {}
 
@@ -37,6 +44,8 @@ class DivergenceTracker:
         now = self._clock()
         key = (symbol_lbank, exchange)
         window = self._window.setdefault(key, [])
+        if window and now - window[-1][0] > self.max_gap_s:
+            window.clear()  # stale gap: not a sustained observation
         if pct >= self.threshold:
             window.append((now, pct))
         else:

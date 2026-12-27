@@ -42,7 +42,9 @@ class FakeBybit(BybitSource):
             if self.fail:
                 return httpx.Response(403, json={"retCode": -1})
             if request.url.path == "/v5/market/tickers":
-                return httpx.Response(200, json=load("bybit_tickers.json"))
+                body = load("bybit_tickers.json")
+                body["time"] = int(time.time() * 1000)  # fresh, not stale
+                return httpx.Response(200, json=body)
             return httpx.Response(200, json=load("bybit_open_interest.json"))
 
         super().__init__(settings, transport=httpx.MockTransport(handler))

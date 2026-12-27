@@ -59,8 +59,7 @@ cadence (~33s effective). The collector now runs two independent loops:
   exponential backoff with jitter + `Retry-After` on 403/429/5xx and
   transport errors (`HTTP_MAX_RETRIES`, default 3), and a circuit breaker
   that pauses 5 min after 3 consecutive 403s, fails fast while open, then
-  admits one half-open probe. External polling in `--loop` is still S2.1;
-  the external layer remains disabled by default and not live-verified.
+  admits one half-open probe.
 - **Timestamps**: new market/book rows store `request_ts`, `recv_ts` and
   `ts_quality='recv'`; `ts` is the receive time, so features cannot look
   ahead. Legacy rows are kept, marked `ts_quality='request_start'` with
@@ -76,6 +75,42 @@ cadence (~33s effective). The collector now runs two independent loops:
 - **.env**: inline comments are stripped (quoted values keep `#`), and
   invalid values/ranges fail loudly at startup instead of silently
   falling back.
+
+## External OI service (S2.1)
+
+LBank has no public OI endpoint, so OI/funding reference data comes from
+the optional external layer (Bybit primary, Binance secondary). It is
+**disabled by default** (`EXTERNAL_ENABLE=false`), **fixture-tested only
+and NOT live-verified** (both venues were geo-blocked from the build
+machine), and every row is stored in `ext_*` tables labeled
+"external reference — NOT LBank data". Enable it with
+`EXTERNAL_ENABLE=true` in `.env`; any failure degrades to core mode.
+
+- **Independent service task** in `--loop`: mapping refresh
+  (`EXTERNAL_MAPPING_REFRESH_S`, default 1h) + OI/funding polling
+  (`EXTERNAL_POLL_INTERVAL_S`, default 60s) run as their own asyncio
+  task and never block the market/book loops. Sources poll in parallel
+  with per-source failure isolation. `--once` builds the mapping itself
+  before polling.
+- **Bulk endpoints**: Bybit tickers and Binance premiumIndex are ONE
+  request for the whole universe. Binance current OI has no documented
+  bulk endpoint, so it stays one request per symbol, capped to the
+  highest-turnover mapped symbols (`EXTERNAL_MAX_SYMBOLS`, default 100,
+  0 = no cap) and paced by the resilience limiter.
+- **Like-for-like prices**: quotes carry an explicit `price_type`
+  (Bybit `last`, Binance `mark`); mapping/divergence compare against the
+  matching LBank field, normalized as
+  `ext_price / mult_ext * mult_lbank`.
+- **Staleness**: rows older than `EXTERNAL_STALENESS_S` (default 90s) are
+  stored flagged `quality='stale'` for audit, excluded from divergence,
+  and never upgrade the mode to `core+external_OI`. Divergence windows
+  also break on observation gaps larger than the staleness window.
+- **Mapping**: power-of-ten prefixes of any size (`1000000MOG` -> `MOG`),
+  exact-symbol match wins among multiplier candidates, coverage/unmapped
+  reflect the latest mapping run per exchange. Category lists can be
+  corrected via `CATEGORY_OVERRIDES="GAS=crypto,..."`.
+- `report.py` opens the DB **read-only** (no schema, no migrations) and
+  summarizes external rows by source/quality.
 
 ## Order-book resolution limit (read before using pump/dump signals)
 

@@ -259,9 +259,12 @@ def symbols(conn: sqlite3.Connection, search: str = "",
         sql += " AND symbol LIKE ?"
         params.append(f"%{search.strip().upper()}%")
     sql += " ORDER BY turnover_24h DESC NULLS LAST, symbol"
+    from config.settings import get_settings
+
+    overrides = get_settings().category_overrides
     out = []
     for r in conn.execute(sql, params):
-        cat = classify(r["symbol"])
+        cat = classify(r["symbol"], overrides)
         if category and category != "all" and cat != category:
             continue
         out.append({
@@ -332,10 +335,13 @@ def latest_valid_orderbook(conn: sqlite3.Connection, symbol: str,
 
 def external_status(conn: sqlite3.Connection) -> dict[str, Any]:
     """External OI/funding coverage. ALWAYS labeled as external reference —
-    NOT LBank data, and marked disabled / not live-verified."""
+    NOT LBank data, and marked disabled / not live-verified. Includes
+    fresh/stale quality split when the S2.1 metadata columns exist."""
     out: dict[str, Any] = {"label": EXTERNAL_LABEL, "oi_rows": 0,
                            "funding_rows": 0, "divergence_events": 0,
-                           "by_exchange": {}, "last_oi_ts": None}
+                           "by_exchange": {}, "last_oi_ts": None,
+                           "last_oi_recv_ts": None,
+                           "oi_quality": {}, "funding_quality": {}}
     if _table_exists(conn, "ext_oi"):
         out["oi_rows"] = _count(conn, "ext_oi")
         out["last_oi_ts"] = conn.execute(
@@ -343,8 +349,22 @@ def external_status(conn: sqlite3.Connection) -> dict[str, Any]:
         out["by_exchange"] = {
             r["exchange"]: r["n"] for r in conn.execute(
                 "SELECT exchange, COUNT(*) AS n FROM ext_oi GROUP BY exchange")}
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(ext_oi)")]
+        if "quality" in cols:
+            out["oi_quality"] = {
+                f"{r['exchange']}:{r['quality']}": r["n"] for r in conn.execute(
+                    "SELECT exchange, quality, COUNT(*) AS n FROM ext_oi "
+                    "GROUP BY exchange, quality")}
+            out["last_oi_recv_ts"] = conn.execute(
+                "SELECT MAX(recv_ts) FROM ext_oi").fetchone()[0]
     if _table_exists(conn, "ext_funding"):
         out["funding_rows"] = _count(conn, "ext_funding")
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(ext_funding)")]
+        if "quality" in cols:
+            out["funding_quality"] = {
+                f"{r['exchange']}:{r['quality']}": r["n"] for r in conn.execute(
+                    "SELECT exchange, quality, COUNT(*) AS n FROM ext_funding "
+                    "GROUP BY exchange, quality")}
     if _table_exists(conn, "divergence_events"):
         out["divergence_events"] = _count(conn, "divergence_events")
     return out

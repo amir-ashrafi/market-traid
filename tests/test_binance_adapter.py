@@ -47,7 +47,8 @@ def test_parse_oi_history_fixture():
 def test_parse_premium_index_fixture():
     fund, mark = parse_premium_index(load("binance_premium_index.json"), 0)
     assert fund is not None and fund.rate == 0.0001
-    assert mark == 64750.00
+    assert mark is not None and mark.price == 64750.00
+    assert mark.price_type == "mark"  # never confused with a last price
 
 
 def test_drift_shapes():
@@ -69,7 +70,8 @@ def test_latest_oi_funding_prices_roundtrip():
     oi, funding, prices = _run(src.fetch_latest_oi_funding_prices(["BTCUSDT"]))
     assert oi["BTCUSDT"].oi == 52150.25
     assert funding["BTCUSDT"].rate == 0.0001
-    assert prices["BTCUSDT"] == 64750.00
+    assert prices["BTCUSDT"].price == 64750.00
+    assert prices["BTCUSDT"].price_type == "mark"
 
 
 def _run(coro):
