@@ -270,6 +270,29 @@ class Settings:
     backtest_calibration_bins: int = field(
         default_factory=lambda: _env_int("BACKTEST_CALIBRATION_BINS", 10))
 
+    # --- ML layer (stage 6; pure-Python models, no heavy deps) ---
+    # Shadow probability logging only; NEVER replaces rule score,
+    # cost gate, or risk manager. Disabled until a model is trained
+    # on enough real labeled data and validated out-of-sample.
+    ml_enable: bool = field(
+        default_factory=lambda: _env_bool("ML_ENABLE", False))
+    # Insufficient-data guard: training refuses below these minima
+    # instead of producing a junk model from thin data.
+    ml_min_samples: int = field(
+        default_factory=lambda: _env_int("ML_MIN_SAMPLES", 500))
+    ml_min_days: float = field(
+        default_factory=lambda: _env_float("ML_MIN_DAYS", 14.0))
+    ml_min_class_samples: int = field(
+        default_factory=lambda: _env_int("ML_MIN_CLASS_SAMPLES", 100))
+    ml_model_kind: str = field(
+        default_factory=lambda: _env_str("ML_MODEL_KIND", "auto"))
+    ml_calibration: str = field(
+        default_factory=lambda: _env_str("ML_CALIBRATION", "platt"))
+    ml_walk_forward_folds: int = field(
+        default_factory=lambda: _env_int("ML_WALK_FORWARD_FOLDS", 3))
+    ml_threshold: float = field(
+        default_factory=lambda: _env_float("ML_THRESHOLD", 0.6))
+
     # --- data quality (Stage 1 additions) ---
     # Decoupled loops: marketData is ONE bulk request every market_interval_s;
     # order-book requests run through the SAME global limiter
@@ -426,6 +449,19 @@ class Settings:
               "BACKTEST_EMBARGO_S must be >= 0")
         check(2 <= self.backtest_calibration_bins <= 50,
               "BACKTEST_CALIBRATION_BINS must be in [2, 50]")
+        check(self.ml_min_samples >= 10,
+              "ML_MIN_SAMPLES must be >= 10")
+        check(self.ml_min_days > 0, "ML_MIN_DAYS must be > 0")
+        check(self.ml_min_class_samples >= 5,
+              "ML_MIN_CLASS_SAMPLES must be >= 5")
+        check(self.ml_model_kind in ("auto", "logistic", "gbm"),
+              "ML_MODEL_KIND must be auto|logistic|gbm")
+        check(self.ml_calibration in ("platt", "isotonic"),
+              "ML_CALIBRATION must be platt|isotonic")
+        check(0 <= self.ml_walk_forward_folds <= 20,
+              "ML_WALK_FORWARD_FOLDS must be in [0, 20]")
+        check(0.0 < self.ml_threshold < 1.0,
+              "ML_THRESHOLD must be in (0, 1)")
         check(self.orderbook_retention_s >= 0, "ORDERBOOK_RETENTION_S must be >= 0")
         check(self.retention_full_days >= 0, "RETENTION_FULL_DAYS must be >= 0")
         check(0 < self.retention_raw_keep_days <= 3650,

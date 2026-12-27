@@ -118,9 +118,31 @@ class Collector:
             signals_path = settings.signals_db_path or str(
                 storage.path.with_name("signals.db"))
             self._shadow_store = SignalsStore(signals_path)
+            ml_predictor = None
+            if settings.ml_enable:
+                # ML shadow logging only (stage 6). A missing/invalid
+                # model disables ML; it never blocks collection and
+                # never replaces cost gate / risk manager.
+                try:
+                    from strategy.ml import MLPredictor
+                    artifact = self._shadow_store.latest_ml_model()
+                    if artifact is None:
+                        log.warning(
+                            "ML_ENABLE=true but no trained model in "
+                            "registry; ML shadow logging disabled "
+                            "(train with ml.py train)")
+                    else:
+                        ml_predictor = MLPredictor(artifact)
+                        log.info("ML shadow logging enabled: model %s",
+                                 ml_predictor.model_id)
+                except Exception as exc:  # noqa: BLE001 - isolation
+                    log.error("ML model load failed, ML disabled: %s",
+                              exc)
+                    ml_predictor = None
             self.shadow = ShadowSignalEngine(
                 settings, store=self._shadow_store,
-                run_id=f"live-{int(time.time() * 1000)}")
+                run_id=f"live-{int(time.time() * 1000)}",
+                ml_predictor=ml_predictor)
 
     # ---------- LBank ----------
     async def refresh_symbols(self) -> dict[str, int]:

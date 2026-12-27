@@ -41,6 +41,12 @@ cp .env.example .env   # optional; defaults are safe (external disabled)
     --signals-db data/signals.db --apply    # prune verified raw only
 .venv/bin/python retention.py coverage --db data/bot.db --days 30
 
+# ML layer (stage 6, offline; refuses to train on thin data):
+.venv/bin/python ml.py build-dataset --signals-db data/signals.db
+.venv/bin/python ml.py train --signals-db data/signals.db
+.venv/bin/python ml.py evaluate --signals-db data/signals.db
+.venv/bin/python ml.py predict-smoke --signals-db data/signals.db
+
 # Read-only dashboard (data health only; no trading controls, no live calls):
 .venv/bin/pip install streamlit       # if missing
 .venv/bin/streamlit run dashboard/app.py
@@ -291,6 +297,60 @@ hundred GB over 6 months if kept raw. S4.1 keeps the series
   **not ticks**. The S4 backtest still replays raw recv-stamped rows
   and warns when a requested range only has aggregates (raw pruned),
   instead of silently treating bars as snapshots.
+
+## ML layer (stage 6)
+
+A real ML model trained **only on this project's own shadow
+signals**: decision-time feature snapshot -> closed outcome net of
+modeled fees/slippage/funding. No external LLM/API. **Dependency
+choice:** numpy/scikit-learn/LightGBM/XGBoost are not installed and
+not required — logistic regression (baseline) and histogram
+gradient-boosted trees are implemented in pure Python
+(`strategy/ml.py`), so the pipeline runs anywhere the collector
+does. Any future LightGBM/XGBoost option must beat these baselines
+out-of-sample behind the same interface.
+
+- **No leakage**: features are known at `decision_ts` only; the
+  label becomes known at outcome close. Train/validation/test
+  splits are by time with an embargo **and purging** — a train
+  sample whose label overlaps the validation period is dropped
+  (likewise validation vs test). Imputation/standardization/bin
+  edges fit on train only; Platt/isotonic calibration fits on
+  validation only; model selection uses validation, never test.
+  Walk-forward folds reuse the S4 expanding-window protocol.
+- **Selection bias, stated**: only signals that opened a shadow
+  position have outcomes, so the model estimates
+  P(net win | signal opened), conditioned on the cost gate + risk
+  manager. Vetoed/cost-rejected signals are counted as unlabeled,
+  never treated as losses.
+- **Insufficient-data guard**: `ml.py train` refuses (exit 2, no
+  model stored) below `ML_MIN_SAMPLES=500` labeled outcomes,
+  `ML_MIN_DAYS=14` days of decision span, or
+  `ML_MIN_CLASS_SAMPLES=100` examples of each class. Live
+  collection has only just started, so until those minima are met
+  this layer is **synthetic-validated only**.
+- **Registry + shadow logging**: trained artifacts (params,
+  feature schema `ml-features-v1` + hash, data range, sample
+  counts, metrics, warnings) persist in `signals.db`
+  (`ml_models`); predictions log to `ml_predictions` alongside
+  `rule_score`. Shadow logging is **disabled by default**
+  (`ML_ENABLE=false`) and, when enabled, never replaces the rule
+  score, cost gate, or risk manager — it cannot veto, size, or
+  gate a signal. A feature-schema mismatch refuses prediction.
+- **Metrics**: AUC, log loss, Brier, precision/recall at
+  thresholds, expectancy of ML-filtered signals vs rule-only
+  baselines, per-hypothesis (momentum/fade) breakdown.
+  `ml.py evaluate` scores only out-of-sample decisions
+  (>= test split start, including later data as it accrues).
+- Dashboard shadow page and `report.py` show the latest registry
+  model, sample size, test AUC/Brier, and warnings read-only.
+
+First meaningful training needs, at minimum, the guard defaults
+above: **>=500 closed labeled shadow outcomes spanning >=14 days
+with >=100 net wins and >=100 non-wins** — and even then the model
+is only a candidate until `ml.py evaluate` confirms it on later
+real data. Prefer 1,000+ outcomes over 30+ days before trusting
+calibrated probabilities for any filtering decision.
 
 ## Order-book resolution limit (read before using pump/dump signals)
 

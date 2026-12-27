@@ -77,6 +77,22 @@ CREATE TABLE IF NOT EXISTS calibrated_probabilities (
     model_id TEXT, signal_id TEXT, probability REAL,
     PRIMARY KEY (model_id, signal_id)
 );
+-- ML layer (stage 6) model registry + shadow predictions. The ML
+-- probability lives here, alongside rule_score; it never overwrites
+-- signals.rule_score/probability and never gates a trade by itself.
+CREATE TABLE IF NOT EXISTS ml_models (
+    model_id TEXT PRIMARY KEY, created_ts INTEGER, kind TEXT,
+    version TEXT, feature_schema_version TEXT,
+    feature_schema_hash TEXT, artifact_json TEXT,
+    metrics_json TEXT, metadata_json TEXT
+);
+CREATE TABLE IF NOT EXISTS ml_predictions (
+    model_id TEXT, signal_id TEXT, ts INTEGER,
+    probability REAL, rule_score REAL,
+    PRIMARY KEY (model_id, signal_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ml_predictions_signal
+    ON ml_predictions(signal_id);
 """
 
 
@@ -201,6 +217,74 @@ class SignalsStore:
                 "VALUES (?,?,?)",
                 [(model_id, sid, float(prob))
                  for sid, prob in sorted(probabilities.items())])
+
+    # ------------------------------------------------------------ ML (S6)
+    def save_ml_model(self, artifact: dict) -> str:
+        """Persist a trained ML artifact + metadata in the registry."""
+        metadata = artifact.get("metadata", {})
+        self.conn.execute(
+            "INSERT OR REPLACE INTO ml_models VALUES "
+            "(?,?,?,?,?,?,?,?,?)",
+            (artifact["model_id"],
+             int(metadata.get("created_ts_ms")
+                 or time.time() * 1000),
+             artifact.get("kind"), artifact.get("version"),
+             artifact.get("feature_schema_version"),
+             artifact.get("feature_schema_hash"),
+             json.dumps(artifact, sort_keys=True, default=str),
+             json.dumps(artifact.get("metrics", {}),
+                        sort_keys=True, default=str),
+             json.dumps(metadata, sort_keys=True, default=str)))
+        self.conn.commit()
+        return str(artifact["model_id"])
+
+    def latest_ml_model(self) -> Optional[dict]:
+        row = self.conn.execute(
+            "SELECT artifact_json FROM ml_models "
+            "ORDER BY created_ts DESC, model_id DESC LIMIT 1").fetchone()
+        return json.loads(row[0]) if row else None
+
+    def ml_model(self, model_id: str) -> Optional[dict]:
+        row = self.conn.execute(
+            "SELECT artifact_json FROM ml_models WHERE model_id=?",
+            (model_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_ml_prediction(self, model_id: str, signal_id: str,
+                           ts_ms: int, probability: float,
+                           rule_score: float) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO ml_predictions VALUES "
+            "(?,?,?,?,?)",
+            (model_id, signal_id, int(ts_ms), float(probability),
+             float(rule_score)))
+        self.conn.commit()
+
+    def ml_summary(self) -> dict:
+        q = self.conn.execute
+        latest = q(
+            "SELECT model_id, created_ts, kind, version, "
+            "feature_schema_version, metrics_json, metadata_json "
+            "FROM ml_models ORDER BY created_ts DESC, model_id DESC "
+            "LIMIT 1").fetchone()
+        out: dict = {
+            "models": q("SELECT COUNT(*) FROM ml_models").fetchone()[0],
+            "predictions": q(
+                "SELECT COUNT(*) FROM ml_predictions").fetchone()[0],
+            "latest_model": None,
+        }
+        if latest is not None:
+            out["latest_model"] = {
+                "model_id": latest["model_id"],
+                "created_ts": latest["created_ts"],
+                "kind": latest["kind"],
+                "version": latest["version"],
+                "feature_schema_version":
+                    latest["feature_schema_version"],
+                "metrics": json.loads(latest["metrics_json"] or "{}"),
+                "metadata": json.loads(latest["metadata_json"] or "{}"),
+            }
+        return out
 
     def summary(self) -> dict:
         q = self.conn.execute

@@ -65,6 +65,11 @@ class SignalCandidate:
     target_distance_pct: float
     rule_score: float                # 0..100, NOT a probability
     probability: Optional[float] = None
+    # ML layer (stage 6): calibrated P(net win | opened) logged
+    # alongside rule_score when ML_ENABLE and a model exists. Never
+    # replaces the cost gate or risk manager; None when disabled.
+    ml_probability: Optional[float] = None
+    ml_model_id: Optional[str] = None
     features: Optional[FeatureSnapshot] = None
     reason_codes: tuple[str, ...] = ()
     mode: str = "core"

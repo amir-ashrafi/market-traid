@@ -120,6 +120,11 @@ def q_backtest(signals_db: str) -> dict:
     return queries.backtest_status(signals_db)
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def q_ml(signals_db: str) -> dict:
+    return queries.ml_status(signals_db)
+
+
 def _open_or_stop(db: str) -> bool:
     if not Path(db).exists():
         st.error(f"Database not found: `{db}`. Run the collector first "
@@ -422,20 +427,42 @@ def page_shadow() -> None:
         st.info("No backtest run stored yet — run "
                 "`.venv/bin/python backtest.py --db data/bot.db "
                 "--signals-db data/signals.db`.")
-        return
-    m = bt["metrics"]
-    b1, b2, b3, b4 = st.columns(4)
-    b1.metric("Backtest trades", f"{m.get('trades', 0):,}")
-    b2.metric("Win rate", f"{(m.get('win_rate') or 0):.1%}")
-    b3.metric("Net PnL (modeled $)", f"{m.get('net_pnl_usd', 0):,.2f}")
-    b4.metric("Max drawdown $", f"{m.get('max_drawdown_usd', 0):,.2f}")
-    if m.get("tiny_sample"):
-        st.warning(m.get("sample_note", "Tiny sample."))
-    for warning in bt["quality_warnings"]:
-        st.warning(warning)
-    st.caption(f"Run {bt['run_id']} · calibration models: "
-               f"{[c['method'] for c in bt['calibration_models']]} · "
-               f"{bt['note']}")
+    else:
+        m = bt["metrics"]
+        b1, b2, b3, b4 = st.columns(4)
+        b1.metric("Backtest trades", f"{m.get('trades', 0):,}")
+        b2.metric("Win rate", f"{(m.get('win_rate') or 0):.1%}")
+        b3.metric("Net PnL (modeled $)",
+                  f"{m.get('net_pnl_usd', 0):,.2f}")
+        b4.metric("Max drawdown $",
+                  f"{m.get('max_drawdown_usd', 0):,.2f}")
+        if m.get("tiny_sample"):
+            st.warning(m.get("sample_note", "Tiny sample."))
+        for warning in bt["quality_warnings"]:
+            st.warning(warning)
+        st.caption(f"Run {bt['run_id']} · calibration models: "
+                   f"{[c['method'] for c in bt['calibration_models']]}"
+                   f" · {bt['note']}")
+    st.subheader("ML layer (stage 6, shadow probability only)")
+    ml = q_ml(signals_db)
+    if not ml["available"] or ml["latest_model"] is None:
+        st.info("No ML model trained yet — training refuses until "
+                "enough real labeled outcomes exist. Check with "
+                "`.venv/bin/python ml.py build-dataset "
+                "--signals-db data/signals.db`.")
+    else:
+        latest = ml["latest_model"]
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("ML model", str(latest["kind"]))
+        m2.metric("Labeled samples",
+                  f"{latest.get('labeled_samples') or 0:,}")
+        m3.metric("Test AUC", f"{latest.get('test_auc') or 0:.3f}")
+        m4.metric("Shadow predictions", f"{ml['predictions']:,}")
+        for warning in latest.get("warnings", []):
+            st.warning(warning)
+        st.caption(f"Model {latest['model_id']} · "
+                   f"{latest['feature_schema_version']} · "
+                   f"{ml['note']}")
 
 
 PAGES = {

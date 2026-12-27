@@ -52,10 +52,17 @@ class ShadowSignalEngine:
         store: Optional[SignalsStore] = None,
         run_id: str = "shadow-run",
         categories: Optional[dict[str, str]] = None,
+        ml_predictor=None,
     ) -> None:
         self.s = settings
         self.store = store
         self.run_id = run_id
+        # ML layer (stage 6): optional predictor with
+        # predict_candidate(candidate) -> calibrated probability and
+        # a model_id. Logging only — it never gates, sizes, or vetoes;
+        # cost gate + risk manager keep full authority. Disabled by
+        # default (ML_ENABLE=false) until validated out-of-sample.
+        self.ml_predictor = ml_predictor if settings.ml_enable else None
         self.risk = RiskManager(settings)
         self.categories = dict(categories or {})
         self._state: dict[str, _SymbolState] = {}
@@ -307,8 +314,26 @@ class ShadowSignalEngine:
                 candidate.reason_codes += ("cost_gate",)
             else:
                 self.pending.append(candidate)
+            if self.ml_predictor is not None:
+                # Shadow logging only; a predictor failure must never
+                # break signal logging or collection.
+                try:
+                    candidate.ml_probability = float(
+                        self.ml_predictor.predict_candidate(candidate))
+                    candidate.ml_model_id = str(
+                        self.ml_predictor.model_id)
+                except Exception as exc:  # noqa: BLE001 - isolation
+                    log.error("ML shadow prediction failed: %s", exc)
+                    candidate.ml_probability = None
+                    candidate.ml_model_id = None
             if self.store is not None:
                 self.store.save_signal(candidate)
+                if candidate.ml_probability is not None \
+                        and candidate.ml_model_id:
+                    self.store.save_ml_prediction(
+                        candidate.ml_model_id, candidate.signal_id,
+                        candidate.decision_ts_ms,
+                        candidate.ml_probability, candidate.rule_score)
             out.append(candidate)
             log.info("shadow signal %s %s %s %s score=%.1f status=%s",
                      candidate.signal_id, f.symbol, hypothesis, direction,

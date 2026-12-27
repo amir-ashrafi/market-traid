@@ -345,6 +345,7 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
         lines += _external_summary(storage)
         lines += _shadow_summary(db_path, s)
         lines += _backtest_summary(db_path, s)
+        lines += _ml_summary(db_path, s)
         lines += ["", "NOTE: ext_* tables are 'external reference — NOT LBank data'.",
                   "NOTE: S2.2 two-tier book cadence at defaults is ~6.7s for "
                   "hot symbols and ~44.4s for baseline symbols inside a "
@@ -674,5 +675,34 @@ def _backtest_summary(db_path: Path, settings) -> list[str]:
                f"max_drawdown=${m.get('max_drawdown_usd', 0):.2f} "
                f"tiny_sample={m.get('tiny_sample')}")
     for warning in bt["quality_warnings"]:
+        out.append(f"  WARNING: {warning}")
+    return out
+
+
+def _ml_summary(db_path: Path, settings) -> list[str]:
+    """ML layer registry summary from signals.db (read-only).
+
+    Shadow probability only; disabled by default; edge unproven
+    until evaluated on later real data."""
+    from dashboard.queries import ml_status
+    signals_db = settings.signals_db_path or str(
+        Path(db_path).with_name("signals.db"))
+    ml = ml_status(signals_db)
+    out = ["", "ML layer (stage 6, shadow probability only; "
+           "ML_ENABLE=false by default):"]
+    if not ml["available"] or ml["latest_model"] is None:
+        out.append("  (no ML model trained yet; training refuses "
+                   "until enough real labeled outcomes exist — "
+                   "see ml.py build-dataset)")
+        return out
+    latest = ml["latest_model"]
+    out.append(
+        f"  model={latest['model_id']} kind={latest['kind']} "
+        f"labeled={latest.get('labeled_samples')} "
+        f"days={latest.get('days_span')} "
+        f"test_auc={latest.get('test_auc')} "
+        f"test_brier={latest.get('test_brier')} "
+        f"shadow_predictions={ml['predictions']}")
+    for warning in latest.get("warnings", []):
         out.append(f"  WARNING: {warning}")
     return out

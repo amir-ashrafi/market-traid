@@ -545,3 +545,57 @@ def continuity_status(conn: sqlite3.Connection,
         "table_bytes": report["bytes"]["table_bytes"],
         "note": report["note"],
     }
+
+
+def ml_status(signals_db_path: str | Path) -> dict[str, Any]:
+    """ML layer summary (read-only): latest registry model, metrics,
+    sample size, warnings. ML probability is shadow logging only and
+    never replaces rule score / cost gate / risk manager."""
+    out: dict[str, Any] = {
+        "available": False, "models": 0, "predictions": 0,
+        "latest_model": None,
+        "note": "ML shadow probability only; disabled by default "
+                "(ML_ENABLE=false); edge unproven until evaluated "
+                "on later real data",
+    }
+    path = Path(signals_db_path)
+    if not path.exists():
+        return out
+    conn = connect_ro(path)
+    try:
+        if not _table_exists(conn, "ml_models"):
+            return out
+        out["available"] = True
+        out["models"] = _count(conn, "ml_models")
+        if _table_exists(conn, "ml_predictions"):
+            out["predictions"] = _count(conn, "ml_predictions")
+        row = conn.execute(
+            "SELECT model_id, created_ts, kind, version, "
+            "feature_schema_version, metrics_json, metadata_json "
+            "FROM ml_models ORDER BY created_ts DESC, model_id DESC "
+            "LIMIT 1").fetchone()
+        if row is not None:
+            metrics = json.loads(row["metrics_json"] or "{}")
+            metadata = json.loads(row["metadata_json"] or "{}")
+            kind = row["kind"]
+            test = (metrics.get(kind, {}).get("test", {})
+                    .get("calibrated", {}))
+            dataset = metadata.get("dataset", {})
+            out["latest_model"] = {
+                "model_id": row["model_id"],
+                "created_ts": row["created_ts"],
+                "kind": kind,
+                "version": row["version"],
+                "feature_schema_version":
+                    row["feature_schema_version"],
+                "labeled_samples": dataset.get("labeled"),
+                "days_span": dataset.get("days_span"),
+                "split_counts": metadata.get("split_counts", {}),
+                "test_auc": test.get("auc"),
+                "test_brier": test.get("brier"),
+                "test_n": test.get("n"),
+                "warnings": metadata.get("warnings", []),
+            }
+        return out
+    finally:
+        conn.close()
