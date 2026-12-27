@@ -70,16 +70,25 @@ loops above). Consequences:
 
 - Gap detection per symbol with **per-table expected intervals** — market:
   `GAP_MULTIPLIER x MARKET_INTERVAL_S` (default 3x10s = 30s); orderbook:
-  `GAP_MULTIPLIER x (deep_book_symbols / request rate)` (default 3x~22s =
-  ~66s) — stored in `data_quality` and summarized in `report.py` (total,
-  worst 10 symbols by total gap time, longest, cause split routine /
-  downtime / error-overlap). Orderbook gaps use valid rows only.
+  `GAP_MULTIPLIER x deep_book_symbols / (request rate - 1/MARKET_INTERVAL_S)`
+  (default 3x~22s = ~67s) — stored in `data_quality` and summarized in
+  `report.py` (total, worst 10 symbols by total gap time, longest, cause
+  split routine / downtime / error-overlap). Orderbook gaps use valid rows
+  only.
+- `lbank_funding` is **change-only**: a row is stored only when `fundingRate`
+  or the funding time changes, plus one heartbeat row per symbol per hour
+  (schema unchanged). This cuts the funding table from ~845 rows/cycle to a
+  tiny fraction.
+- `needSuspend` from `/instrument` is persisted, and every market cycle records
+  `symbols_missing_vs_prev` (count + symbols) in `data_quality`, so a symbol
+  vanishing between cycles is traceable in `report.py`.
 - Duplicate protection: `UNIQUE(symbol, ts)` on market/orderbook/funding rows;
   rejected duplicates are counted and their rate reported.
 - Uptime % from per-cycle heartbeats; failed cycles listed with timestamps
   and error types; snapshots per symbol with category tags (crypto / stock /
   commodity); measured rows/day and MiB/day per table (span >= 1h); disk
-  estimate for the current cadence.
+  estimate uses the measured latest-session rates and prints a monthly
+  (30-day) projection per table plus a total.
 - Optional retention, both default OFF: `ORDERBOOK_RETENTION_S` raw-deletes
   old book snapshots; `RETENTION_FULL_DAYS` downsamples market/orderbook/
   funding older than N days to the last row per (symbol, minute).

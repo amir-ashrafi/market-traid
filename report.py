@@ -83,6 +83,8 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
             if n and table_bytes.get(table):
                 avg_bytes[table] = table_bytes[table] / n
 
+        measured_rpd: dict[str, float] = {}
+        rough = False
         if latest is not None:
             days = latest.duration_s / 86400
             rough = latest.duration_s < 3600
@@ -102,6 +104,7 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
                                  "no rate yet)")
                     continue
                 rpd = n / days
+                measured_rpd[table] = rpd
                 mbpd = rpd * avg_bytes.get(table, 0) / 1024 / 1024
                 note = " (span < 1h: rough)" if rough else ""
                 lines.append(f"  {table}: {n} rows in session, "
@@ -141,6 +144,7 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
 
             # ---------------------------------- per-cycle coverage analysis --
             lines += _per_cycle_analysis(storage, latest, counts, s)
+            lines += _missing_metric(storage)
 
         # ------------------------------------------------ whole-DB totals --
         size = db_path.stat().st_size if db_path.exists() else 0
@@ -168,24 +172,29 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
                          f"{mbpd:.2f} MiB/day over {days:.2f} days "
                          "(includes downtime)")
 
-        # --- disk estimate for the decoupled cadence + retention proposal ---
-        lines += ["", "Disk estimate (decoupled cadence, from settings + "
-                  "measured avg row size):"]
-        n_symbols = counts.get("lbank_symbols") or 0
-        est_market_rows = n_symbols * 86400 / s.market_interval_s
-        rate = 1.0 / max(s.min_request_interval_s, 1e-9)
-        est_book_rows = max(
-            0.0, 86400 * rate * (1 - 1 / (s.market_interval_s * rate)))
-        if avg_bytes.get("lbank_market"):
-            lines.append(f"  lbank_market  ~{est_market_rows:,.0f} rows/day"
-                         f" -> {est_market_rows * avg_bytes['lbank_market'] / 1024 / 1024:.1f} MiB/day")
+        # --- disk estimate from MEASURED latest-session rates + retention ---
+        lines += ["", "Disk estimate (measured latest-session rates; "
+                  "monthly = 30 days):"]
+        if latest is not None and measured_rpd:
+            total_mb_day = 0.0
+            for table, rpd in measured_rpd.items():
+                mbpd = rpd * avg_bytes.get(table, 0) / 1024 / 1024
+                total_mb_day += mbpd
+                lines.append(
+                    f"  {table}: {rpd:,.0f} rows/day -> {mbpd:.2f} MiB/day "
+                    f"-> {mbpd * 30 / 1024:.2f} GiB/month")
+            lines.append(f"  TOTAL: {total_mb_day:.2f} MiB/day -> "
+                         f"{total_mb_day * 30 / 1024:.2f} GiB/month")
+            if rough:
+                lines.append("  (latest session is < 1h: rates are rough)")
+            if "lbank_funding" in measured_rpd:
+                lines.append("  lbank_funding above was measured with the OLD "
+                             "every-cycle writes; the new change-only logic "
+                             "(rate/time change + 1/h heartbeat) will be much "
+                             "lower — re-measure after the next session.")
         else:
-            lines.append(f"  lbank_market  ~{est_market_rows:,.0f} rows/day")
-        if avg_bytes.get("lbank_orderbook"):
-            lines.append(f"  lbank_orderbook ~{est_book_rows:,.0f} rows/day"
-                         f" -> {est_book_rows * avg_bytes['lbank_orderbook'] / 1024 / 1024:.1f} MiB/day")
-        else:
-            lines.append(f"  lbank_orderbook ~{est_book_rows:,.0f} rows/day")
+            lines.append("  (no measurable latest session yet; run the "
+                         "collector to get measured rates)")
         lines.append("  Retention proposal (configurable, default OFF): "
                      "RETENTION_FULL_DAYS>0 keeps full resolution for N days, "
                      "then downsamples market/orderbook/funding to the last "
@@ -325,16 +334,18 @@ def _per_cycle_analysis(storage, session, counts, settings) -> list[str]:
         "  WHERE ts BETWEEN ? AND ? GROUP BY symbol"
         ") WHERE c < ?", (session.start_ms, session.end_ms, batches)).fetchone()[0]
 
-    missing: list[tuple[str, int | None]] = []
+    missing: list[tuple[str, int | None, int]] = []
     if instruments:
-        missing = [(r[0], r[1]) for r in conn.execute(
-            "SELECT s.symbol, MAX(m.ts) FROM lbank_symbols s "
+        missing = [(r[0], r[1], r[2]) for r in conn.execute(
+            "SELECT s.symbol, MAX(m.ts), COALESCE(s.need_suspend, 0) "
+            "FROM lbank_symbols s "
             "LEFT JOIN lbank_market m ON m.symbol = s.symbol "
             "WHERE s.symbol NOT IN "
             "  (SELECT symbol FROM lbank_market WHERE ts=?) "
             "GROUP BY s.symbol ORDER BY s.symbol", (latest_ts,)).fetchall()]
     never = [m for m in missing if m[1] is None]
     dropped = [m for m in missing if m[1] is not None]
+    suspended = sum(1 for m in missing if m[2])
 
     out = ["", "Why per-symbol rows are fewer than expected per cycle "
            "(measured from the DB):"]
@@ -348,15 +359,21 @@ def _per_cycle_analysis(storage, session, counts, settings) -> list[str]:
     if instruments:
         out.append(f"  {len(missing)} listed instrument(s) are absent from the "
                    f"latest batch: {len(never)} never returned since collection "
-                   f"began, {len(dropped)} appeared earlier but dropped out.")
+                   f"began, {len(dropped)} appeared earlier but dropped out. "
+                   f"needSuspend=1 on {suspended} of them.")
         if dropped:
-            ex = ", ".join(f"{sym} (last {_fmt_ts(ts)})" for sym, ts in dropped[:5])
+            ex = ", ".join(
+                f"{sym} (last {_fmt_ts(ts)}"
+                + (", needSuspend=1" if ns else "") + ")"
+                for sym, ts, ns in dropped[:5])
             out.append(f"  Dropped out: {ex}"
                        + (" ..." if len(dropped) > 5 else ""))
         out.append("  Interpretation: LBank's marketData returns only its "
                    "active set; suspended/delisted instruments are omitted "
-                   "silently. Stored data cannot distinguish suspended vs "
-                   "delisted because needSuspend is not persisted.")
+                   "silently. needSuspend is now persisted, so a flagged "
+                   "instrument is traceable as suspended; instruments that "
+                   "vanish without the flag were delisted or removed from the "
+                   "instrument list.")
     out.append(f"  Cycle interval measured: {session.avg_cycle_s:.1f}s "
                f"(configured MARKET_INTERVAL_S={settings.market_interval_s}). "
                + ("Cycles are running slower than configured."
@@ -367,6 +384,29 @@ def _per_cycle_analysis(storage, session, counts, settings) -> list[str]:
         out.append(f"  Rows/day at this cadence: ~{expected:,.0f} "
                    f"(rows/cycle x 86400/cycle_s). Whole-DB per-day averages "
                    "are lower because sessions are separated by downtime.")
+    return out
+
+
+def _missing_metric(storage) -> list[str]:
+    """Recent per-cycle 'symbols missing vs previous cycle' events."""
+    conn = storage.conn
+    out = ["", "Symbols missing vs previous cycle (recorded every cycle):"]
+    rows = conn.execute(
+        "SELECT ts, value, detail FROM data_quality "
+        "WHERE metric='symbols_missing_vs_prev' AND value > 0 "
+        "ORDER BY ts DESC LIMIT 10").fetchall()
+    events, worst = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(value), 0) FROM data_quality "
+        "WHERE metric='symbols_missing_vs_prev' AND value > 0").fetchone()
+    if not events:
+        out.append("  (no cycle has dropped a symbol vs its predecessor)")
+        return out
+    out.append(f"  cycles with a drop: {events}; max in one cycle: {worst}")
+    for ts, value, detail in rows:
+        out.append(f"  {_fmt_ts(ts)}: {value:g} missing — "
+                   f"{detail or '(no detail)'}")
+    if events > len(rows):
+        out.append(f"  ... and {events - len(rows)} earlier event(s)")
     return out
 
 

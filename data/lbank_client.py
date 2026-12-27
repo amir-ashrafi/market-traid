@@ -46,6 +46,7 @@ def parse_instrument(raw: dict) -> SymbolInfo:
         max_leverage=_f(raw.get("maxLeverage")) or 0.0,
         price_limit_upper=_f(raw.get("priceLimitUpperValue")) or 0.0,
         price_limit_lower=_f(raw.get("priceLimitLowerValue")) or 0.0,
+        need_suspend=int(_f(raw.get("needSuspend")) or 0),
     )
 
 

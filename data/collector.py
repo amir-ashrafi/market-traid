@@ -81,6 +81,9 @@ class Collector:
 
     async def poll_market(self) -> int:
         ts_ms = int(time.time() * 1000)
+        prev_symbols = {r[0] for r in self.storage.conn.execute(
+            "SELECT symbol FROM lbank_market "
+            "WHERE ts=(SELECT MAX(ts) FROM lbank_market)").fetchall()}
         snaps = [parse_market(d, ts_ms) for d in await self.lbank.get_market_data()]
         inserted, duplicates = self.storage.save_market(snaps)
         if duplicates:
@@ -89,8 +92,17 @@ class Collector:
         stale = sum(1 for s in snaps if s.last_time_s and ts_ms / 1000 - s.last_time_s > 120)
         self.storage.save_quality("lbank", "market_rows", inserted)
         self.storage.save_quality("lbank", "stale_gt120s", stale)
-        log.info("market poll: %d inserted, %d dup, %d stale",
-                 inserted, duplicates, stale)
+        # traceability: which symbols disappeared vs the previous cycle
+        missing = sorted(prev_symbols - {s.symbol for s in snaps})
+        self.storage.save_quality("lbank", "symbols_missing_vs_prev",
+                                  len(missing),
+                                  detail=",".join(missing[:50]))
+        if missing:
+            log.warning("symbols missing vs previous cycle: %d (%s%s)",
+                        len(missing), ", ".join(missing[:10]),
+                        " ..." if len(missing) > 10 else "")
+        log.info("market poll: %d inserted, %d dup, %d stale, %d missing",
+                 inserted, duplicates, stale, len(missing))
         return inserted
 
     # ---------- order-book loop (one symbol per request, round-robin) ----------

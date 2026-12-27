@@ -135,3 +135,16 @@ def test_jitter_backoff_bounds():
         expected = 2.0 * (2 ** attempt)
         assert expected * 0.75 <= d <= expected * 1.25
         assert d <= 300.0 * 1.25 or attempt >= 7
+
+
+def test_parse_instrument_persists_need_suspend():
+    from data.lbank_client import parse_instrument
+
+    raw = {"symbol": "DEADUSDT", "base": "DEAD", "priceTick": 0.01,
+           "volumeTick": 1, "minOrderVolume": "1", "maxOrderVolume": "100",
+           "minOrderCost": "1", "maxLeverage": 20,
+           "priceLimitUpperValue": 0.1, "priceLimitLowerValue": 0.1,
+           "needSuspend": 1}
+    info = parse_instrument(raw)
+    assert info.need_suspend == 1
+    assert parse_instrument({**raw, "needSuspend": 0}).need_suspend == 0

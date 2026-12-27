@@ -287,3 +287,41 @@ def _make_collector(tmp_path: Path,
                         base_url=LBANK_BASE)
     storage = Storage(tmp_path / "quality.db")
     return Collector(s, storage, lbank, bybit=FakeBybit(s))
+
+
+def test_orderbook_expected_interval_includes_market_bulk_share():
+    from data.quality import expected_interval_s
+
+    s = Settings(min_request_interval_s=1.0, market_interval_s=10.0,
+                 deep_book_symbols=20)
+    assert expected_interval_s("lbank_market", s) == 10.0
+    # book rate = 1 req/s - 1/10 req/s = 0.9 req/s -> 20 / 0.9
+    assert abs(expected_interval_s("lbank_orderbook", s) - 20 / 0.9) < 1e-9
+
+    starved = Settings(min_request_interval_s=1.0, market_interval_s=1.0)
+    assert expected_interval_s("lbank_orderbook", starved) == float("inf")
+
+
+def test_report_disk_estimate_uses_measured_rates_and_monthly(tmp_path):
+    storage = Storage(tmp_path / "d.db")
+    # 1h session, 7 batches (336 rows/day for one symbol)
+    for t in range(0, 3_600_000 + 1, 600_000):
+        storage.save_market([snap("X", t)])
+    db = tmp_path / "d.db"
+    storage.close()
+    text = report_module.report(db, Settings())
+    assert "Disk estimate (measured latest-session rates" in text
+    assert "lbank_market:" in text and "rows/day" in text
+    assert "GiB/month" in text and "TOTAL:" in text
+
+
+def test_report_missing_vs_prev_cycle_metric(tmp_path):
+    storage = Storage(tmp_path / "m.db")
+    storage.save_market([snap("AUSDT", 0), snap("BUSDT", 0)])
+    storage.save_quality("lbank", "symbols_missing_vs_prev", 1,
+                         detail="BUSDT")
+    db = tmp_path / "m.db"
+    storage.close()
+    text = report_module.report(db, Settings())
+    assert "Symbols missing vs previous cycle" in text
+    assert "1 missing — BUSDT" in text

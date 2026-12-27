@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS lbank_symbols (
     ts INTEGER, symbol TEXT PRIMARY KEY, base TEXT, price_tick REAL,
     volume_tick REAL, min_order_volume REAL, max_order_volume REAL,
     min_order_cost REAL, max_leverage REAL,
-    price_limit_upper REAL, price_limit_lower REAL
+    price_limit_upper REAL, price_limit_lower REAL,
+    need_suspend INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS lbank_market (
     ts INTEGER, symbol TEXT, last_price REAL, marked_price REAL,
@@ -80,7 +81,21 @@ class Storage:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         self._migrate_orderbook_is_valid()
+        self._migrate_symbols_need_suspend()
         self.conn.commit()
+        # Latest stored funding row per symbol: change-only inserts + 1/h
+        # heartbeat. Loaded lazily from the DB (works after a restart).
+        self._funding_cache: dict[str, Optional[tuple[int, Optional[float],
+                                                     Optional[float]]]] = {}
+
+    def _migrate_symbols_need_suspend(self) -> None:
+        """One-time migration: persist the raw needSuspend flag so
+        suspended/delisted instruments are traceable."""
+        cols = [r[1] for r in self.conn.execute(
+            "PRAGMA table_info(lbank_symbols)").fetchall()]
+        if "need_suspend" not in cols:
+            self.conn.execute(
+                "ALTER TABLE lbank_symbols ADD COLUMN need_suspend INTEGER DEFAULT 0")
 
     def _migrate_orderbook_is_valid(self) -> None:
         """One-time migration for DBs created before the order-book parsing
@@ -105,20 +120,52 @@ class Storage:
         ts = ts or int(time.time() * 1000)
         rows = [(ts, s.symbol, s.base, s.price_tick, s.volume_tick, s.min_order_volume,
                  s.max_order_volume, s.min_order_cost, s.max_leverage,
-                 s.price_limit_upper, s.price_limit_lower) for s in symbols]
+                 s.price_limit_upper, s.price_limit_lower, s.need_suspend)
+                for s in symbols]
         with self.conn:
             self.conn.executemany(
-                "INSERT OR REPLACE INTO lbank_symbols VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+                "INSERT OR REPLACE INTO lbank_symbols "
+                "(ts, symbol, base, price_tick, volume_tick, min_order_volume, "
+                " max_order_volume, min_order_cost, max_leverage, "
+                " price_limit_upper, price_limit_lower, need_suspend) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+
+    def _last_funding(self, symbol: str):
+        """Latest stored (ts, funding_rate, next_fee_time_ms) for a symbol,
+        cached in memory; loaded from the DB on first use (restart-safe)."""
+        if symbol not in self._funding_cache:
+            row = self.conn.execute(
+                "SELECT ts, funding_rate, next_fee_time_ms FROM lbank_funding "
+                "WHERE symbol=? ORDER BY ts DESC LIMIT 1", (symbol,)).fetchone()
+            self._funding_cache[symbol] = tuple(row) if row else None
+        return self._funding_cache[symbol]
 
     def save_market(self, snaps: Iterable[MarketSnapshot]) -> tuple[int, int]:
         """Returns (inserted, duplicates). Duplicates are rejected by the
-        UNIQUE(symbol, ts) constraint and counted, never silently dropped."""
+        UNIQUE(symbol, ts) constraint and counted, never silently dropped.
+
+        lbank_funding rows are written ONLY when funding_rate or the funding
+        time changes, plus one heartbeat row per symbol per hour. The schema
+        is unchanged (still ts, symbol, funding_rate, next_fee_time_ms,
+        fee_interval_s)."""
+        snaps = list(snaps)
         rows = [(s.ts_ms, s.symbol, s.last_price, s.marked_price, s.underlying_price,
                  s.funding_rate, s.next_fee_time_ms, s.fee_interval_s, s.volume_24h,
                  s.turnover_24h, s.open_24h, s.high_24h, s.low_24h,
                  s.last_time_s, s.instrument_status) for s in snaps]
-        fund_rows = [(s.ts_ms, s.symbol, s.funding_rate, s.next_fee_time_ms,
-                      s.fee_interval_s) for s in snaps if s.funding_rate is not None]
+        fund_rows = []
+        for s in snaps:
+            if s.funding_rate is None:
+                continue
+            last = self._last_funding(s.symbol)
+            changed = (last is None or last[1] != s.funding_rate
+                       or last[2] != s.next_fee_time_ms)
+            heartbeat = last is not None and s.ts_ms - last[0] >= 3_600_000
+            if changed or heartbeat:
+                fund_rows.append((s.ts_ms, s.symbol, s.funding_rate,
+                                  s.next_fee_time_ms, s.fee_interval_s))
+                self._funding_cache[s.symbol] = (
+                    s.ts_ms, s.funding_rate, s.next_fee_time_ms)
         with self.conn:
             before = self.conn.total_changes
             self.conn.executemany(

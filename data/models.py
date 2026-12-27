@@ -20,6 +20,9 @@ class SymbolInfo:
     # 0.2 = +/-20% (varies per symbol, e.g. BTCUSDT 0.05, SNDKUSDT 0.2).
     price_limit_upper: float
     price_limit_lower: float
+    # Raw needSuspend flag from /instrument (persisted for delisting audits;
+    # marketData omits non-active symbols silently).
+    need_suspend: int = 0
 
 
 @dataclass(frozen=True)

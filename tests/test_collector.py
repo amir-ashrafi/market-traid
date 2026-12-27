@@ -313,3 +313,42 @@ def test_external_success_upgrades_mode_and_labels_data(tmp_path):
     assert oi_rows
     assert all(label == "external reference — NOT LBank data" for label, _ in oi_rows)
     collector.storage.close()
+
+
+def test_market_poll_records_symbols_missing_vs_previous_cycle(tmp_path):
+    """A symbol vanishing between cycles must be persisted as a metric."""
+    from data.models import MarketSnapshot
+
+    def mkt(symbol: str, price: float) -> dict:
+        return {"symbol": symbol, "lastPrice": str(price),
+                "markedPrice": str(price), "underlyingPrice": str(price),
+                "fundingRate": "0.0001", "positionFeeTime": 14400,
+                "volume24h": "10", "turnover24h": "1000",
+                "open24h": "1", "high24h": "1", "low24h": "1",
+                "lastTime": 1794753630, "instrumentStatus": "2"}
+
+    class FakeLBank:
+        def __init__(self):
+            self.batches = [
+                [mkt("AUSDT", 1), mkt("BUSDT", 2), mkt("CUSDT", 3)],
+                [mkt("AUSDT", 1), mkt("CUSDT", 3)],
+            ]
+
+        async def get_market_data(self):
+            return self.batches.pop(0)
+
+    settings = Settings(min_request_interval_s=0.0)
+    storage = Storage(tmp_path / "c.db")
+    collector = Collector(settings, storage, FakeLBank())
+
+    async def scenario():
+        await collector.poll_market()
+        await collector.poll_market()
+
+    asyncio.run(scenario())
+    rows = storage.conn.execute(
+        "SELECT value, detail FROM data_quality "
+        "WHERE metric='symbols_missing_vs_prev' ORDER BY ts, rowid").fetchall()
+    assert [r[0] for r in rows] == [0.0, 1.0]
+    assert rows[1][1] == "BUSDT"
+    storage.close()
