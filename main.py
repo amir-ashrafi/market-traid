@@ -41,6 +41,7 @@ def main() -> int:
             else:
                 await collector.run_forever()  # refreshes symbols itself
         finally:
+            collector.close()
             await collector.lbank.aclose()
             for src in collector.ext_sources.values():
                 await src.aclose()  # type: ignore[attr-defined]

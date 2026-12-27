@@ -141,6 +141,48 @@ machine), and every row is stored in `ext_*` tables labeled
   bid/ask/total depth, and imbalance computed only from valid
   recv-stamped books. This is data-layer readiness, not a signal engine.
 
+
+## Shadow signal engine (S3)
+
+The collector feeds recv-stamped market/book data (and fresh external OI
+when enabled) into a **shadow, signal-only** engine (`strategy/`). It
+logs to a separate `data/signals.db` (override with `SIGNALS_DB_PATH`;
+disable with `SHADOW_ENABLE=false`). **Nothing executes** — there is no
+order placement, and the `orders`/`fills` tables exist empty for the
+later paper stage.
+
+- **Dual hypotheses**: every pump/dump detector event logs BOTH a
+  momentum and a fade signal. The edge is **unproven**; neither side is
+  privileged, and vetoed/cost-rejected/losing signals are all kept.
+- **No look-ahead**: decisions use only data with `recv_ts <=
+  decision_ts`; legacy request-start rows are ignored. Entry is priced
+  from the first snapshot AFTER the signal (long at ask / short at bid
+  with a fresh book, else a pessimistic spread), never the trigger.
+- **Features**: robust median/MAD z-scores (per-symbol, category
+  fallback), turnover-delta proxy (there is no trade tape, so no
+  CVD/aggressor claims), book spread/depth/imbalance/age with explicit
+  staleness, largest-level wall proxy, funding, and fresh external OI
+  interpreted only jointly with price/flow (never OI alone; external
+  OI remains **not live-verified**).
+- **Score, not probability**: `rule_score` is an uncalibrated 0..100
+  ranking; `probability` stays NULL until calibration in S4+.
+- **Cost gate + risk veto**: modeled taker fees (defaults maker
+  0.02% / taker 0.06% are **unconfirmed for the account tier**),
+  slippage, spread and funding must be covered by the target move.
+  The risk manager can APPROVE/REDUCE/VETO with reason codes; sizing
+  is risk%-of-equity over stop distance, leverage hard-capped at 3x,
+  max 3 concurrent shadow positions, category concentration limits,
+  daily loss / profit-target stops, duplicate prevention, and a
+  `SHADOW_KILL_SWITCH` flag.
+- **Outcomes**: shadow positions close on SL/TP/timeout (SL assumed
+  first when one observation touches both), with PnL net of modeled
+  fees/slippage/funding in a component ledger.
+- **Replay**: `strategy.replay.replay_events` / `load_events` run
+  stored recv-stamped rows through the identical engine path
+  deterministically (the S4 backtest foundation).
+- Dashboard page 6 and `report.py` show shadow signals, open shadow
+  positions, per-hypothesis stats and risk vetoes, read-only.
+
 ## Order-book resolution limit (read before using pump/dump signals)
 
 At the mandated 1 req/s sequential pacing, S2.2 defaults refresh hot

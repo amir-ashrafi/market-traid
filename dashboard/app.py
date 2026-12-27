@@ -110,6 +110,11 @@ def q_external(db: str) -> dict:
         conn.close()
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def q_shadow(signals_db: str) -> dict:
+    return queries.shadow_status(signals_db)
+
+
 def _open_or_stop(db: str) -> bool:
     if not Path(db).exists():
         st.error(f"Database not found: `{db}`. Run the collector first "
@@ -352,12 +357,45 @@ def page_external() -> None:
                "separately.")
 
 
+# ------------------------------------------------------------- page: shadow --
+
+@_refresh
+def page_shadow() -> None:
+    st.subheader("6 · Shadow signals (S3, signal-only)")
+    st.warning("Shadow mode: nothing executes. Edge is unproven, "
+               "probability is uncalibrated (rule score only), and modeled "
+               "fees are unconfirmed for the account tier.")
+    settings = get_settings()
+    signals_db = settings.signals_db_path or str(
+        DB_PATH.with_name("signals.db"))
+    s = q_shadow(signals_db)
+    if not s["available"]:
+        st.info("No signals.db yet — run the collector with "
+                "SHADOW_ENABLE=true.")
+        return
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Signals logged", f"{s['signals']:,}")
+    c2.metric("Open shadow positions", f"{len(s['open_positions']):,}")
+    c3.metric("Closed shadow positions", f"{s['closed_positions']:,}")
+    c4.metric("Net shadow PnL (modeled $)", f"{s['net_pnl_usd']:,.2f}")
+    if s["by_hypothesis"]:
+        st.dataframe(pd.DataFrame(
+            [{"hypothesis": k, **v} for k, v in s["by_hypothesis"].items()]),
+            use_container_width=True, hide_index=True)
+    if s["open_positions"]:
+        st.dataframe(pd.DataFrame(s["open_positions"]),
+                     use_container_width=True, hide_index=True)
+    st.caption(f"Risk verdicts: {s['risk_verdicts']} · "
+               f"Signal status: {s['signal_status']}")
+
+
 PAGES = {
     "Collector health": page_health,
     "Data quality": page_quality,
     "Symbols": page_symbols,
     "Symbol detail": page_detail,
     "External reference": page_external,
+    "Shadow signals": page_shadow,
 }
 
 

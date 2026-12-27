@@ -417,3 +417,52 @@ def external_status(conn: sqlite3.Connection) -> dict[str, Any]:
     if _table_exists(conn, "divergence_events"):
         out["divergence_events"] = _count(conn, "divergence_events")
     return out
+
+
+def shadow_status(signals_db_path: str | Path) -> dict[str, Any]:
+    """S3 shadow signals summary (read-only). Edge unproven, probability
+    uncalibrated, fees unconfirmed — display only, no trading controls."""
+    out: dict[str, Any] = {
+        "available": False, "signals": 0, "open_positions": [],
+        "closed_positions": 0, "net_pnl_usd": 0.0, "by_hypothesis": {},
+        "risk_verdicts": {}, "signal_status": {},
+        "note": "shadow signal-only; edge unproven; probability "
+                "uncalibrated; modeled fees unconfirmed",
+    }
+    path = Path(signals_db_path)
+    if not path.exists():
+        return out
+    conn = connect_ro(path)
+    try:
+        if not _table_exists(conn, "signals"):
+            return out
+        out["available"] = True
+        out["signals"] = _count(conn, "signals")
+        out["closed_positions"] = conn.execute(
+            "SELECT COUNT(*) FROM shadow_positions WHERE status='closed'"
+        ).fetchone()[0]
+        out["net_pnl_usd"] = float(conn.execute(
+            "SELECT COALESCE(SUM(net_pnl),0) FROM signal_outcomes"
+        ).fetchone()[0])
+        out["open_positions"] = [dict(r) for r in conn.execute(
+            "SELECT symbol, hypothesis, direction, entry_ts, entry_price, "
+            "stop_loss, take_profit, notional_usd, leverage "
+            "FROM shadow_positions WHERE status='open' "
+            "ORDER BY entry_ts LIMIT 50")]
+        for r in conn.execute(
+                "SELECT hypothesis, COUNT(*) n, "
+                "COALESCE(SUM(o.net_pnl),0) pnl FROM signals s "
+                "LEFT JOIN signal_outcomes o ON o.signal_id=s.signal_id "
+                "GROUP BY hypothesis"):
+            out["by_hypothesis"][r["hypothesis"]] = {
+                "signals": r["n"], "net_pnl_usd": float(r["pnl"])}
+        for r in conn.execute(
+                "SELECT verdict, COUNT(*) n FROM risk_decisions "
+                "GROUP BY verdict"):
+            out["risk_verdicts"][r["verdict"]] = r["n"]
+        for r in conn.execute(
+                "SELECT status, COUNT(*) n FROM signals GROUP BY status"):
+            out["signal_status"][r["status"]] = r["n"]
+        return out
+    finally:
+        conn.close()

@@ -44,6 +44,8 @@ from data.models import (ExtFundingPoint, ExtOIPoint, ExtPriceQuote,
                          MappingRecord, MarketSnapshot, SymbolInfo)
 from data.quality import IncrementalGapTracker, expected_interval_s
 from data.storage import Storage
+from strategy.engine import ShadowSignalEngine
+from strategy.store import SignalsStore
 
 log = logging.getLogger("collector")
 
@@ -106,6 +108,18 @@ class Collector:
         self._external_task: Optional[asyncio.Task] = None
         self._symbols_refreshed_mono: Optional[float] = None
         self._symbol_task: Optional[asyncio.Task] = None
+        # S3 shadow signal engine (signal-only; nothing executes).
+        # Disabled only by SHADOW_ENABLE=false; store lives next to bot.db
+        # unless SIGNALS_DB_PATH overrides it.
+        self.shadow: Optional[ShadowSignalEngine] = None
+        self._shadow_store: Optional[SignalsStore] = None
+        if settings.shadow_enable:
+            signals_path = settings.signals_db_path or str(
+                storage.path.with_name("signals.db"))
+            self._shadow_store = SignalsStore(signals_path)
+            self.shadow = ShadowSignalEngine(
+                settings, store=self._shadow_store,
+                run_id=f"live-{int(time.time() * 1000)}")
 
     # ---------- LBank ----------
     async def refresh_symbols(self) -> dict[str, int]:
@@ -139,6 +153,9 @@ class Collector:
         # never replace a working universe with a partial one.
         self.symbols = enriched
         self._symbols_refreshed_mono = time.monotonic()
+        if self.shadow is not None:
+            self.shadow.set_categories(
+                {i.symbol: i.category for i in enriched if i.category})
         self.storage.save_quality("lbank", "symbols_count", len(enriched))
         if stats.get("history_rows"):
             self.storage.save_quality(
@@ -185,6 +202,12 @@ class Collector:
             self._prev_market = self._latest_market
             self._latest_market = {sn.symbol: sn for sn in snaps}
             self._refresh_book_symbols()
+            if self.shadow is not None:
+                try:
+                    self.shadow.on_market_batch(snaps)
+                except Exception as exc:  # shadow must never break collection
+                    log.error("shadow engine market feed failed: %s",
+                              fmt_exc(exc))
         if missing:
             log.warning("symbols missing vs previous cycle: %d (%s%s)",
                         len(missing), ", ".join(missing[:10]),
@@ -359,6 +382,11 @@ class Collector:
         self._book_scheduler.record_attempt(
             symbol, attempt_ts, recv_ts_ms=snap.recv_ts_ms,
             success=snap.ts_quality == "recv")
+        if self.shadow is not None:
+            try:
+                self.shadow.on_book(snap)
+            except Exception as exc:
+                log.error("shadow engine book feed failed: %s", fmt_exc(exc))
         self._gap_tracker.observe(
             "lbank_orderbook", symbol, snap.ts_ms,
             self._book_scheduler.cadence_s(symbol)
@@ -544,6 +572,11 @@ class Collector:
                 quality=self._quality_for(fu.ts_ms, now_ms)))
         self.storage.save_ext_oi(labeled_oi)
         self.storage.save_ext_funding(labeled_funding)
+        if self.shadow is not None:
+            try:
+                self.shadow.on_external_oi(labeled_oi)
+            except Exception as exc:
+                log.error("shadow engine OI feed failed: %s", fmt_exc(exc))
         return fresh, stale
 
     def _divergence_check(self, exchange: str,
@@ -681,6 +714,11 @@ class Collector:
                         ("gaps", f"{table}_worst_s", summary["worst_gap_s"],
                          "incremental, since collector start"))
             self.storage.save_quality_many(quality_rows, ts=now_ms)
+
+    def close(self) -> None:
+        if self._shadow_store is not None:
+            self._shadow_store.close()
+            self._shadow_store = None
 
     # ---------- drivers ----------
     async def run_once(self) -> dict[str, int]:

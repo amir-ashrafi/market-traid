@@ -1,0 +1,189 @@
+"""Persistent shadow-signal store (separate signals.db, S3).
+
+Every signal is kept — approved, vetoed, cost-rejected, winning and
+losing. Nothing is cherry-picked or deleted. ``orders``/``fills`` exist
+as empty schema for the later paper stage; S3 never writes to them and
+nothing executes. PnL ledger components (gross, fees, funding) sum to
+net PnL; slippage is embedded in entry/exit prices, never double-counted.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Optional
+
+from strategy.models import (RiskDecision, ShadowPosition, SignalCandidate,
+                             SignalOutcome)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY, started_ts INTEGER, mode TEXT,
+    config_json TEXT, note TEXT
+);
+CREATE TABLE IF NOT EXISTS signals (
+    signal_id TEXT PRIMARY KEY, run_id TEXT, symbol TEXT, category TEXT,
+    hypothesis TEXT, direction TEXT, decision_ts INTEGER,
+    reference_price REAL, stop_distance_pct REAL, target_distance_pct REAL,
+    rule_score REAL, probability REAL, mode TEXT, status TEXT,
+    cost_estimate_pct REAL, expected_move_pct REAL,
+    reason_codes TEXT, features_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_signals_symbol_ts ON signals(symbol, decision_ts);
+CREATE TABLE IF NOT EXISTS risk_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT, ts INTEGER,
+    verdict TEXT, reason_codes TEXT, qty REAL, notional_usd REAL,
+    leverage REAL, risk_usd REAL
+);
+CREATE TABLE IF NOT EXISTS shadow_positions (
+    position_id TEXT PRIMARY KEY, signal_id TEXT, run_id TEXT,
+    symbol TEXT, category TEXT, hypothesis TEXT, direction TEXT,
+    entry_ts INTEGER, entry_price REAL, stop_loss REAL, take_profit REAL,
+    qty REAL, notional_usd REAL, leverage REAL, status TEXT,
+    exit_ts INTEGER, exit_price REAL, exit_reason TEXT,
+    gross_pnl REAL, fees_usd REAL, funding_usd REAL, net_pnl REAL
+);
+CREATE INDEX IF NOT EXISTS idx_shadow_pos_status ON shadow_positions(status);
+CREATE TABLE IF NOT EXISTS signal_outcomes (
+    signal_id TEXT PRIMARY KEY, position_id TEXT, closed_ts INTEGER,
+    exit_reason TEXT, exit_price REAL, net_pnl REAL, r_multiple REAL
+);
+CREATE TABLE IF NOT EXISTS pnl_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, position_id TEXT, ts INTEGER,
+    component TEXT, amount_usd REAL, note TEXT
+);
+-- Designed empty for the paper stage (S5); S3 never writes here.
+CREATE TABLE IF NOT EXISTS orders (
+    order_id TEXT PRIMARY KEY, signal_id TEXT, symbol TEXT, side TEXT,
+    qty REAL, price REAL, status TEXT, created_ts INTEGER
+);
+CREATE TABLE IF NOT EXISTS fills (
+    fill_id TEXT PRIMARY KEY, order_id TEXT, symbol TEXT, qty REAL,
+    price REAL, fee_usd REAL, ts INTEGER
+);
+"""
+
+
+class SignalsStore:
+    def __init__(self, path: Path | str) -> None:
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.path)
+        self.conn.row_factory = sqlite3.Row
+        if self.path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def start_run(self, run_id: str, mode: str, config: dict,
+                  started_ts_ms: Optional[int] = None) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO runs VALUES (?,?,?,?,?)",
+            (run_id, started_ts_ms or int(time.time() * 1000), mode,
+             json.dumps(config, sort_keys=True),
+             "shadow signal-only; edge unproven; probability uncalibrated"))
+        self.conn.commit()
+
+    def save_signal(self, c: SignalCandidate) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO signals VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (c.signal_id, c.run_id, c.symbol, c.category, c.hypothesis,
+             c.direction, c.decision_ts_ms, c.reference_price,
+             c.stop_distance_pct, c.target_distance_pct, c.rule_score,
+             c.probability, c.mode, c.status, c.cost_estimate_pct,
+             c.expected_move_pct, json.dumps(list(c.reason_codes)),
+             json.dumps(c.features.as_dict() if c.features else {},
+                        sort_keys=True)))
+        self.conn.commit()
+
+    def update_signal_status(self, signal_id: str, status: str) -> None:
+        self.conn.execute("UPDATE signals SET status=? WHERE signal_id=?",
+                          (status, signal_id))
+        self.conn.commit()
+
+    def save_risk_decision(self, d: RiskDecision) -> None:
+        self.conn.execute(
+            "INSERT INTO risk_decisions "
+            "(signal_id, ts, verdict, reason_codes, qty, notional_usd, "
+            " leverage, risk_usd) VALUES (?,?,?,?,?,?,?,?)",
+            (d.signal_id, d.decision_ts_ms, d.verdict,
+             json.dumps(list(d.reason_codes)), d.qty, d.notional_usd,
+             d.leverage, d.risk_usd))
+        self.conn.commit()
+
+    def save_position(self, p: ShadowPosition) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO shadow_positions VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (p.position_id, p.signal_id, p.run_id, p.symbol, p.category,
+             p.hypothesis, p.direction, p.entry_ts_ms, p.entry_price,
+             p.stop_loss, p.take_profit, p.qty, p.notional_usd, p.leverage,
+             p.status, p.exit_ts_ms, p.exit_price, p.exit_reason,
+             p.gross_pnl, p.fees_usd, p.funding_usd, p.net_pnl))
+        self.conn.commit()
+
+    def save_outcome(self, o: SignalOutcome, p: ShadowPosition) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO signal_outcomes VALUES "
+                "(?,?,?,?,?,?,?)",
+                (o.signal_id, o.position_id, o.closed_ts_ms, o.exit_reason,
+                 o.exit_price, o.net_pnl, o.r_multiple))
+            for component, amount in (
+                    ("gross_pnl", p.gross_pnl),
+                    ("fees", -p.fees_usd),
+                    ("funding", -p.funding_usd)):
+                self.conn.execute(
+                    "INSERT INTO pnl_ledger "
+                    "(position_id, ts, component, amount_usd, note) "
+                    "VALUES (?,?,?,?,?)",
+                    (p.position_id, o.closed_ts_ms, component, amount,
+                     "modeled; slippage embedded in prices"))
+        self.save_position(p)
+
+    def realized_pnl_between(self, start_ms: int, end_ms: int) -> float:
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(net_pnl),0) FROM signal_outcomes "
+            "WHERE closed_ts>=? AND closed_ts<?",
+            (start_ms, end_ms)).fetchone()
+        return float(row[0])
+
+    def summary(self) -> dict:
+        q = self.conn.execute
+        out: dict = {
+            "signals": q("SELECT COUNT(*) FROM signals").fetchone()[0],
+            "open_positions": q(
+                "SELECT COUNT(*) FROM shadow_positions "
+                "WHERE status='open'").fetchone()[0],
+            "closed_positions": q(
+                "SELECT COUNT(*) FROM shadow_positions "
+                "WHERE status='closed'").fetchone()[0],
+            "net_pnl_usd": float(q(
+                "SELECT COALESCE(SUM(net_pnl),0) FROM signal_outcomes"
+            ).fetchone()[0]),
+            "orders": q("SELECT COUNT(*) FROM orders").fetchone()[0],
+            "fills": q("SELECT COUNT(*) FROM fills").fetchone()[0],
+            "by_hypothesis": {},
+            "risk_verdicts": {},
+            "signal_status": {},
+        }
+        for r in q("SELECT hypothesis, COUNT(*) n, "
+                   "COALESCE(SUM(o.net_pnl),0) pnl FROM signals s "
+                   "LEFT JOIN signal_outcomes o "
+                   "ON o.signal_id=s.signal_id GROUP BY hypothesis"):
+            out["by_hypothesis"][r["hypothesis"]] = {
+                "signals": r["n"], "net_pnl_usd": float(r["pnl"])}
+        for r in q("SELECT verdict, COUNT(*) n FROM risk_decisions "
+                   "GROUP BY verdict"):
+            out["risk_verdicts"][r["verdict"]] = r["n"]
+        for r in q("SELECT status, COUNT(*) n FROM signals GROUP BY status"):
+            out["signal_status"][r["status"]] = r["n"]
+        return out

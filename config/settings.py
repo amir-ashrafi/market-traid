@@ -192,6 +192,69 @@ class Settings:
     orderbook_depth: int = field(default_factory=lambda: _env_int("ORDERBOOK_DEPTH", 10))
     db_path: Path = field(default_factory=lambda: REPO_ROOT / "data" / "bot.db")
 
+    # --- S3 shadow signal engine (signal-only; nothing executes) ---
+    # The engine logs momentum AND fade hypotheses with modeled costs.
+    # Edge is unproven and probability stays NULL until calibrated (S4+).
+    shadow_enable: bool = field(
+        default_factory=lambda: _env_bool("SHADOW_ENABLE", True))
+    # Empty = signals.db next to the collector DB (data/signals.db).
+    signals_db_path: str = field(
+        default_factory=lambda: _env_str("SIGNALS_DB_PATH", ""))
+    shadow_warmup_samples: int = field(
+        default_factory=lambda: _env_int("SHADOW_WARMUP_SAMPLES", 30))
+    shadow_window_samples: int = field(
+        default_factory=lambda: _env_int("SHADOW_WINDOW_SAMPLES", 120))
+    shadow_min_turnover_usd: float = field(
+        default_factory=lambda: _env_float("SHADOW_MIN_TURNOVER_USD", 100_000.0))
+    shadow_price_z_threshold: float = field(
+        default_factory=lambda: _env_float("SHADOW_PRICE_Z_THRESHOLD", 3.0))
+    shadow_volume_z_threshold: float = field(
+        default_factory=lambda: _env_float("SHADOW_VOLUME_Z_THRESHOLD", 2.0))
+    shadow_min_abs_return: float = field(
+        default_factory=lambda: _env_float("SHADOW_MIN_ABS_RETURN", 0.003))
+    shadow_max_gap_s: float = field(
+        default_factory=lambda: _env_float("SHADOW_MAX_GAP_S", 45.0))
+    shadow_cooldown_s: float = field(
+        default_factory=lambda: _env_float("SHADOW_COOLDOWN_S", 300.0))
+    shadow_timeout_s: float = field(
+        default_factory=lambda: _env_float("SHADOW_TIMEOUT_S", 3600.0))
+    shadow_equity_usd: float = field(
+        default_factory=lambda: _env_float("SHADOW_EQUITY_USD", 10_000.0))
+    shadow_risk_pct: float = field(
+        default_factory=lambda: _env_float("SHADOW_RISK_PCT", 0.005))
+    # Hard cap agreed with the owner: never above 3x until validated.
+    shadow_max_leverage: float = field(
+        default_factory=lambda: _env_float("SHADOW_MAX_LEVERAGE", 3.0))
+    shadow_max_positions: int = field(
+        default_factory=lambda: _env_int("SHADOW_MAX_POSITIONS", 3))
+    shadow_max_category_positions: int = field(
+        default_factory=lambda: _env_int("SHADOW_MAX_CATEGORY_POSITIONS", 2))
+    shadow_daily_loss_pct: float = field(
+        default_factory=lambda: _env_float("SHADOW_DAILY_LOSS_PCT", 0.02))
+    shadow_profit_target_pct: float = field(
+        default_factory=lambda: _env_float("SHADOW_PROFIT_TARGET_PCT", 0.03))
+    shadow_kill_switch: bool = field(
+        default_factory=lambda: _env_bool("SHADOW_KILL_SWITCH", False))
+    shadow_stop_vol_mult: float = field(
+        default_factory=lambda: _env_float("SHADOW_STOP_VOL_MULT", 2.0))
+    shadow_min_stop_pct: float = field(
+        default_factory=lambda: _env_float("SHADOW_MIN_STOP_PCT", 0.003))
+    shadow_reward_risk: float = field(
+        default_factory=lambda: _env_float("SHADOW_REWARD_RISK", 1.5))
+    # Fee defaults are UNCONFIRMED for the owner's account tier; confirm
+    # with LBank before trusting any net-PnL number.
+    shadow_maker_fee_rate: float = field(
+        default_factory=lambda: _env_float("SHADOW_MAKER_FEE_RATE", 0.0002))
+    shadow_taker_fee_rate: float = field(
+        default_factory=lambda: _env_float("SHADOW_TAKER_FEE_RATE", 0.0006))
+    shadow_slippage_bps: float = field(
+        default_factory=lambda: _env_float("SHADOW_SLIPPAGE_BPS", 2.0))
+    shadow_pessimistic_spread_bps: float = field(
+        default_factory=lambda: _env_float(
+            "SHADOW_PESSIMISTIC_SPREAD_BPS", 10.0))
+    shadow_cost_buffer_mult: float = field(
+        default_factory=lambda: _env_float("SHADOW_COST_BUFFER_MULT", 1.5))
+
     # --- data quality (Stage 1 additions) ---
     # Decoupled loops: marketData is ONE bulk request every market_interval_s;
     # order-book requests run through the SAME global limiter
@@ -275,6 +338,51 @@ class Settings:
                   "inside the global 1/MIN_REQUEST_INTERVAL_S request rate")
         check(self.gap_multiplier >= 1, "GAP_MULTIPLIER must be >= 1")
         check(self.book_pause_s >= 0, "BOOK_PAUSE_S must be >= 0")
+        check(self.shadow_warmup_samples >= 5,
+              "SHADOW_WARMUP_SAMPLES must be >= 5")
+        check(self.shadow_window_samples >= self.shadow_warmup_samples,
+              "SHADOW_WINDOW_SAMPLES must be >= SHADOW_WARMUP_SAMPLES")
+        check(self.shadow_min_turnover_usd >= 0,
+              "SHADOW_MIN_TURNOVER_USD must be >= 0")
+        check(self.shadow_price_z_threshold > 0,
+              "SHADOW_PRICE_Z_THRESHOLD must be > 0")
+        check(self.shadow_volume_z_threshold >= 0,
+              "SHADOW_VOLUME_Z_THRESHOLD must be >= 0")
+        check(0 <= self.shadow_min_abs_return < 1,
+              "SHADOW_MIN_ABS_RETURN must be in [0, 1)")
+        check(self.shadow_max_gap_s > 0, "SHADOW_MAX_GAP_S must be > 0")
+        check(self.shadow_cooldown_s >= 0, "SHADOW_COOLDOWN_S must be >= 0")
+        check(self.shadow_timeout_s > 0, "SHADOW_TIMEOUT_S must be > 0")
+        check(self.shadow_equity_usd > 0, "SHADOW_EQUITY_USD must be > 0")
+        check(0 < self.shadow_risk_pct <= 0.05,
+              "SHADOW_RISK_PCT must be in (0, 0.05]")
+        check(0 < self.shadow_max_leverage <= 3.0,
+              "SHADOW_MAX_LEVERAGE must be in (0, 3] (owner hard cap)")
+        check(1 <= self.shadow_max_positions <= 3,
+              "SHADOW_MAX_POSITIONS must be in [1, 3] (owner cap)")
+        check(1 <= self.shadow_max_category_positions
+              <= self.shadow_max_positions,
+              "SHADOW_MAX_CATEGORY_POSITIONS must be in "
+              "[1, SHADOW_MAX_POSITIONS]")
+        check(0 <= self.shadow_daily_loss_pct < 1,
+              "SHADOW_DAILY_LOSS_PCT must be in [0, 1)")
+        check(0 <= self.shadow_profit_target_pct < 1,
+              "SHADOW_PROFIT_TARGET_PCT must be in [0, 1)")
+        check(self.shadow_stop_vol_mult > 0,
+              "SHADOW_STOP_VOL_MULT must be > 0")
+        check(0 < self.shadow_min_stop_pct < 1,
+              "SHADOW_MIN_STOP_PCT must be in (0, 1)")
+        check(self.shadow_reward_risk > 0, "SHADOW_REWARD_RISK must be > 0")
+        check(0 <= self.shadow_maker_fee_rate < 0.1,
+              "SHADOW_MAKER_FEE_RATE must be in [0, 0.1)")
+        check(0 <= self.shadow_taker_fee_rate < 0.1,
+              "SHADOW_TAKER_FEE_RATE must be in [0, 0.1)")
+        check(self.shadow_slippage_bps >= 0,
+              "SHADOW_SLIPPAGE_BPS must be >= 0")
+        check(self.shadow_pessimistic_spread_bps >= 0,
+              "SHADOW_PESSIMISTIC_SPREAD_BPS must be >= 0")
+        check(self.shadow_cost_buffer_mult >= 1.0,
+              "SHADOW_COST_BUFFER_MULT must be >= 1")
         check(self.orderbook_retention_s >= 0, "ORDERBOOK_RETENTION_S must be >= 0")
         check(self.retention_full_days >= 0, "RETENTION_FULL_DAYS must be >= 0")
 

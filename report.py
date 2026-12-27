@@ -340,6 +340,7 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
             lines.append(f"  ... and {len(unmapped) - 50} more")
 
         lines += _external_summary(storage)
+        lines += _shadow_summary(db_path, s)
         lines += ["", "NOTE: ext_* tables are 'external reference — NOT LBank data'.",
                   "NOTE: S2.2 two-tier book cadence at defaults is ~6.7s for "
                   "hot symbols and ~44.4s for baseline symbols inside a "
@@ -586,4 +587,27 @@ def _external_summary(storage) -> list[str]:
         out.append(f"  {exchange} OI quality={quality}: {n} rows, "
                    f"latest ts={_fmt_ts(max_ts)}, "
                    f"latest recv={_fmt_ts(max_recv)}")
+    return out
+
+
+def _shadow_summary(db_path: Path, settings) -> list[str]:
+    """S3 shadow summary from signals.db next to bot.db (read-only).
+    Edge unproven; probability uncalibrated; modeled fees unconfirmed."""
+    from dashboard.queries import shadow_status
+    signals_db = settings.signals_db_path or str(
+        Path(db_path).with_name("signals.db"))
+    s = shadow_status(signals_db)
+    out = ["", "Shadow signals (S3, signal-only; edge unproven; "
+           "probability uncalibrated; modeled fees unconfirmed):"]
+    if not s["available"]:
+        out.append("  (no signals.db yet)")
+        return out
+    out.append(f"  signals={s['signals']} open={len(s['open_positions'])} "
+               f"closed={s['closed_positions']} "
+               f"net_pnl_modeled=${s['net_pnl_usd']:.2f}")
+    for hyp, stats in sorted(s["by_hypothesis"].items()):
+        out.append(f"  {hyp}: signals={stats['signals']} "
+                   f"net_pnl_modeled=${stats['net_pnl_usd']:.2f}")
+    out.append(f"  risk verdicts: {s['risk_verdicts']}")
+    out.append(f"  signal status: {s['signal_status']}")
     return out
