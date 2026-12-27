@@ -294,6 +294,9 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
                          f"books; investigate response shape before trusting "
                          f"book analysis **")
 
+        lines += _book_age_summary(storage, s)
+        lines += _symbol_history_summary(storage)
+
         # --- snapshots per symbol with category tags ---
         for table in ("lbank_market", "lbank_orderbook"):
             lines += ["", f"Snapshots per symbol [{table}] (category tag):"]
@@ -338,12 +341,60 @@ def report(db_path: Path, settings: Settings | None = None) -> str:
 
         lines += _external_summary(storage)
         lines += ["", "NOTE: ext_* tables are 'external reference — NOT LBank data'.",
-                  "NOTE: per-symbol order-book cadence ~= deep_book_symbols / "
-                  "(request rate - market bulk share); book confirmations lag "
-                  "fast moves — see README."]
+                  "NOTE: S2.2 two-tier book cadence at defaults is ~6.7s for "
+                  "hot symbols and ~44.4s for baseline symbols inside a "
+                  "0.9 req/s book budget; book confirmations lag fast "
+                  "moves — see README."]
         return "\n".join(lines)
     finally:
         storage.close()
+
+
+def _book_age_summary(storage, settings) -> list[str]:
+    """Latest valid recv-stamped book age/cadence distribution (S2.2).
+    Legacy-only symbols count as unknown/stale, never fresh."""
+    out = ["", "Order-book age/cadence (latest valid recv-stamped book "
+           "per symbol):"]
+    dist = storage.book_age_distribution(
+        stale_after_s=settings.book_stale_after_s)
+    if not dist["symbols"]:
+        out.append("  (no valid order-book rows)")
+        return out
+
+    def fmt(value) -> str:
+        return f"{value:.1f}s" if value is not None else "—"
+
+    out.append(
+        f"  symbols={dist['symbols']} fresh={dist['fresh']} "
+        f"stale={dist['stale']} unknown_age={dist['unknown']} "
+        f"(stale after {settings.book_stale_after_s:g}s)")
+    out.append(
+        f"  age median={fmt(dist['age_median_s'])} "
+        f"p90={fmt(dist['age_p90_s'])} max={fmt(dist['age_max_s'])}")
+    out.append(
+        f"  cadence median={fmt(dist['cadence_median_s'])} "
+        f"p90={fmt(dist['cadence_p90_s'])} "
+        f"max={fmt(dist['cadence_max_s'])} "
+        "(interval between two latest books per symbol)")
+    return out
+
+
+def _symbol_history_summary(storage) -> list[str]:
+    """Append-only instrument history coverage (S2.2)."""
+    out = ["", "Symbol history (append-only instrument metadata):"]
+    cov = storage.symbol_history_coverage()
+    if not cov["rows"]:
+        out.append("  (no symbol_history rows yet)")
+        return out
+    out.append(
+        f"  rows={cov['rows']} symbols={cov['symbols']} "
+        f"present={cov['present']} absent={cov['absent']}")
+    out.append(
+        f"  valid_from {_fmt_ts(cov['first_valid_from_ts'])} -> "
+        f"{_fmt_ts(cov['last_valid_from_ts'])}; quality={cov['quality']}")
+    out.append("  Point-in-time lookup uses valid_from<=as_of; legacy "
+               "seeds are marked legacy_seed_unknown_start.")
+    return out
 
 
 def _per_cycle_analysis(storage, session, counts, settings) -> list[str]:

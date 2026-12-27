@@ -29,7 +29,8 @@ def book(symbol: str, ts_ms: int, bid: float = 99.5,
     return OrderBookSnapshot(
         symbol=symbol, ts_ms=ts_ms, depth=2,
         bids=(OrderBookLevel(price=bid, volume=1.0, orders=2),),
-        asks=(OrderBookLevel(price=ask, volume=1.0, orders=3),))
+        asks=(OrderBookLevel(price=ask, volume=1.0, orders=3),),
+        recv_ts_ms=ts_ms, ts_quality="recv")
 
 
 @pytest.fixture()

@@ -1,15 +1,19 @@
-"""Data collector for Stage 0/1 with DECOUPLED loops (post-live-run fix).
+"""Data collector with decoupled loops and two-tier book scheduling.
 
 Live-run finding (2.4h, 270 cycles): sequential book polls starved the
-marketData cadence (~33s effective). New design:
+marketData cadence (~33s effective). Design:
 
-- marketData loop: ONE bulk request every settings.market_interval_s (~5s),
+- marketData loop: ONE bulk request every settings.market_interval_s,
   all symbols.
-- order-book loop: independent task, round-robin over top-N by 24h turnover,
-  paced by the SAME global limiter (LBankClient._req_lock +
-  min_request_interval_s=1s), so total requests stay sequential and
-  conservative. Per-symbol book cadence ~= N / (rate - 1/market_interval_s)
-  (e.g. N=20, rate=1/s -> ~25s/symbol).
+- order-book loop (S2.2): independent task using a deterministic
+  weighted-fair two-tier scheduler inside the book budget (default
+  0.9 req/s of the global 1 req/s): hot detector candidates (turnover +
+  volume/price change) share half the budget (~6.7s for 3 symbols),
+  baseline deep-book symbols share the rest (~44.4s for 20 symbols).
+  The SAME global limiter paces every request.
+- symbol loop (S2.2): instrument universe refresh on its own cadence,
+  feeding append-only symbol_history; failures keep the previous
+  universe and never stall market/book loops.
 - external layer (S2.1): independent service task in --loop (mapping
   refresh + OI/funding polling on its own cadence, per-source failure
   isolation); optional and degrades gracefully to core mode. It never
@@ -26,13 +30,15 @@ import time
 from typing import Optional
 
 from config.settings import Settings, get_settings
+from data.book_scheduler import BookScheduleStatus, TwoTierBookScheduler
+from data.categories import classify
 from data.external.base import EXTERNAL_LABEL
 from data.external.binance import AdapterDriftError as BinanceDrift
 from data.external.binance import BinanceSource
 from data.external.bybit import AdapterDriftError as BybitDrift
 from data.external.bybit import BybitSource
 from data.external.divergence import DivergenceEvent, DivergenceTracker
-from data.external.mapping import SymbolMapper
+from data.external.mapping import SymbolMapper, normalize_symbol
 from data.lbank_client import LBankClient, parse_instrument, parse_market
 from data.models import (ExtFundingPoint, ExtOIPoint, ExtPriceQuote,
                          MappingRecord, MarketSnapshot, SymbolInfo)
@@ -73,15 +79,21 @@ class Collector:
             self.ext_sources[bybit.name] = bybit
         if binance:
             self.ext_sources[binance.name] = binance
-        # round-robin state for the order-book loop
+        # S2.2 two-tier order-book scheduler state. _book_symbols is kept
+        # as the combined hot+baseline list for compatibility/inspection.
+        self._book_scheduler = TwoTierBookScheduler(
+            budget_rps=settings.book_request_budget_rps,
+            hot_share=settings.hot_book_budget_share)
         self._book_symbols: list[str] = []
-        self._rr_index = 0
+        self._rr_index = 0  # legacy attribute; scheduler owns selection
+        self._next_book_slot_mono: Optional[float] = None
         # consecutive empty/sanity-rejected books (pause circuit at 5);
         # network/HTTP errors and duplicates NEVER count toward it
         self._consecutive_bad = 0
         # latest market snapshot per symbol, kept in memory so per-cycle
         # bookkeeping never re-queries history (S2.0)
         self._latest_market: dict[str, MarketSnapshot] = {}
+        self._prev_market: dict[str, MarketSnapshot] = {}
         # incremental gap detection: O(new rows) per cycle, seeded once
         # from MAX(ts) per symbol (bounded by symbol count, not history)
         self._gap_tracker = IncrementalGapTracker()
@@ -92,13 +104,50 @@ class Collector:
         self._external_lock = asyncio.Lock()
         self._mapping_built_mono: Optional[float] = None
         self._external_task: Optional[asyncio.Task] = None
+        self._symbols_refreshed_mono: Optional[float] = None
+        self._symbol_task: Optional[asyncio.Task] = None
 
     # ---------- LBank ----------
-    async def refresh_symbols(self) -> None:
-        self.symbols = [parse_instrument(d) for d in await self.lbank.get_instrument()]
-        self.storage.save_symbols(self.symbols)
-        self.storage.save_quality("lbank", "symbols_count", len(self.symbols))
-        log.info("lbank symbols refreshed: %d", len(self.symbols))
+    async def refresh_symbols(self) -> dict[str, int]:
+        """Refresh the instrument universe through the resilience layer.
+
+        On any fetch/parse/storage failure the previous universe stays in
+        place (the exception propagates to the caller/loop, which logs and
+        retries next cadence). Successful refreshes append symbol_history
+        rows only for actual metadata changes/appearances/disappearances."""
+        rows = await self.lbank.get_instrument()
+        recv_ts = getattr(self.lbank, "last_recv_ts_ms", None) \
+            or int(time.time() * 1000)
+        enriched: list[SymbolInfo] = []
+        for raw in rows:
+            info = parse_instrument(raw)
+            _base, multiplier = normalize_symbol(info.symbol)
+            latest = self._latest_market.get(info.symbol)
+            enriched.append(dataclasses.replace(
+                info,
+                category=classify(info.symbol,
+                                  self.settings.category_overrides),
+                multiplier=multiplier,
+                instrument_status=(latest.instrument_status
+                                   if latest else info.instrument_status),
+            ))
+        stats = self.storage.save_symbols(
+            enriched, ts=recv_ts,
+            category_overrides=self.settings.category_overrides,
+            complete_universe=True)
+        # Assign only after persistence succeeds: a failed refresh must
+        # never replace a working universe with a partial one.
+        self.symbols = enriched
+        self._symbols_refreshed_mono = time.monotonic()
+        self.storage.save_quality("lbank", "symbols_count", len(enriched))
+        if stats.get("history_rows"):
+            self.storage.save_quality(
+                "lbank", "symbol_history_rows", stats["history_rows"],
+                detail=f"absent={stats.get('absent_symbols', 0)}")
+        log.info("lbank symbols refreshed: %d (history +%d, absent %d)",
+                 len(enriched), stats.get("history_rows", 0),
+                 stats.get("absent_symbols", 0))
+        return stats
 
     async def poll_market(self) -> int:
         prev_symbols = set(self._latest_market)
@@ -133,7 +182,9 @@ class Collector:
                 self._gap_tracker.observe(
                     "lbank_market", sn.symbol, sn.ts_ms, expected,
                     self.settings.gap_multiplier)
+            self._prev_market = self._latest_market
             self._latest_market = {sn.symbol: sn for sn in snaps}
+            self._refresh_book_symbols()
         if missing:
             log.warning("symbols missing vs previous cycle: %d (%s%s)",
                         len(missing), ", ".join(missing[:10]),
@@ -142,28 +193,104 @@ class Collector:
                  inserted, duplicates, stale, len(missing))
         return inserted
 
-    # ---------- order-book loop (one symbol per request, round-robin) ----------
+    # ---------- order-book loop (two-tier weighted-fair scheduler) ----------
+    def _hot_candidates(
+            self, ranked: list[MarketSnapshot]) -> list[str]:
+        """Detector candidates: turnover strength plus recent volume/price
+        change versus the previous market snapshot. Deterministic ties by
+        turnover then symbol. This only prioritizes book polling; it is
+        not a signal."""
+        hot_n = self.settings.hot_book_symbols
+        if hot_n <= 0 or not ranked:
+            return []
+        pool_size = min(len(ranked), max(
+            hot_n + self.settings.deep_book_symbols, hot_n * 10))
+        pool = ranked[:pool_size]
+        total = max(len(ranked) - 1, 1)
+        rank_of = {sn.symbol: i for i, sn in enumerate(ranked)}
+
+        def score(sn: MarketSnapshot) -> tuple[float, float, str]:
+            turnover_pct = 1.0 - rank_of[sn.symbol] / total
+            prev = self._prev_market.get(sn.symbol)
+            volume_change = 0.0
+            price_change = 0.0
+            if prev is not None:
+                if sn.volume_24h is not None and prev.volume_24h:
+                    volume_change = min(1.0, abs(
+                        sn.volume_24h - prev.volume_24h)
+                        / max(abs(prev.volume_24h), 1.0))
+                if sn.last_price and prev.last_price:
+                    price_change = min(1.0, abs(
+                        sn.last_price / prev.last_price - 1.0) / 0.20)
+            value = (0.55 * turnover_pct + 0.30 * volume_change
+                     + 0.15 * price_change)
+            return (value, sn.turnover_24h or 0.0, sn.symbol)
+
+        return [sn.symbol for sn in sorted(pool, key=score, reverse=True)
+                [:hot_n]]
+
+    def _seed_book_ages(self, symbols: list[str]) -> None:
+        """Seed scheduler age from latest valid recv-stamped books for
+        newly scheduled symbols (bounded, index-backed)."""
+        if not symbols:
+            return
+        cols = [r[1] for r in self.storage.conn.execute(
+            "PRAGMA table_info(lbank_orderbook)").fetchall()]
+        if "recv_ts" not in cols or "ts_quality" not in cols:
+            return
+        placeholders = ",".join("?" for _ in symbols)
+        for symbol, recv_ts in self.storage.conn.execute(
+                "SELECT symbol, MAX(recv_ts) FROM lbank_orderbook "
+                f"WHERE symbol IN ({placeholders}) AND is_valid=1 "
+                "AND ts_quality='recv' AND recv_ts IS NOT NULL "
+                "GROUP BY symbol", symbols):
+            self._book_scheduler.seed_last_recv(symbol, recv_ts)
+
     def _refresh_book_symbols(self) -> None:
+        """Recompute hot/baseline tiers from in-memory market snapshots
+        (or, before the first poll after restart, the latest stored
+        market batch). Scheduler state/age is preserved for symbols that
+        remain scheduled."""
         if self._latest_market:
             ranked = sorted(
                 self._latest_market.values(),
-                key=lambda sn: sn.turnover_24h or 0.0, reverse=True)
-            self._book_symbols = [
-                sn.symbol for sn in ranked[:self.settings.deep_book_symbols]]
+                key=lambda sn: (sn.turnover_24h or 0.0, sn.symbol),
+                reverse=True)
+            hot = self._hot_candidates(ranked)
+            hot_set = set(hot)
+            baseline = [sn.symbol for sn in ranked
+                        if sn.symbol not in hot_set
+                        ][:self.settings.deep_book_symbols]
         else:
             # restart before the first market poll: bounded latest-batch
             # query (idx_lbank_market_ts), not a history scan
+            limit = (self.settings.hot_book_symbols
+                     + self.settings.deep_book_symbols)
             rows = self.storage.conn.execute(
                 "SELECT symbol FROM lbank_market "
                 "WHERE ts=(SELECT MAX(ts) FROM lbank_market) "
-                "ORDER BY turnover_24h DESC LIMIT ?",
-                (self.settings.deep_book_symbols,)).fetchall()
-            self._book_symbols = [r[0] for r in rows]
-        self._rr_index = 0
+                "ORDER BY turnover_24h DESC, symbol LIMIT ?",
+                (limit,)).fetchall()
+            symbols = [r[0] for r in rows]
+            hot = symbols[:self.settings.hot_book_symbols]
+            baseline = symbols[self.settings.hot_book_symbols:]
+        previous = set(self._book_scheduler.symbols)
+        self._book_scheduler.update(hot, baseline)
+        self._book_symbols = self._book_scheduler.symbols
+        self._seed_book_ages(
+            [s for s in self._book_symbols if s not in previous])
+
+    def book_schedule_status(
+            self, now_ms: Optional[int] = None) -> list[BookScheduleStatus]:
+        """Per-symbol tier/cadence/age/staleness for reports/features."""
+        now_ms = int(now_ms or int(time.time() * 1000))
+        return self._book_scheduler.status(
+            now_ms, self.settings.book_stale_after_s)
 
     async def poll_one_book(self) -> int:
-        """One round-robin order-book request. The global client limiter
-        paces this at <=1 req/s. Return codes:
+        """One scheduler-selected order-book request. The global client
+        limiter paces total requests; the two-tier scheduler decides which
+        symbol is due. Return codes:
           1  stored
           0  duplicate (UNIQUE(symbol, ts)) — never counts as a bad book
          -4  network/HTTP/API error — never counts as a bad book
@@ -173,15 +300,18 @@ class Collector:
          -2  sanity-rejected (bid/ask missing or bid >= ask) -> not stored,
              counted as 'invalid_book', also counts toward the pause.
          -3  not ready yet (top-N list unavailable) — never counted."""
-        if not self._book_symbols or self._rr_index >= len(self._book_symbols):
-            previous = self._book_symbols
-            self._refresh_book_symbols()
-            if not self._book_symbols and previous:
-                self._book_symbols = previous  # keep last known top-N
-        if not self._book_symbols:
+        if not self._book_scheduler:
+            if self._book_symbols:
+                # compatibility: a manually seeded symbol list becomes
+                # the baseline tier
+                self._book_scheduler.update([], self._book_symbols)
+                self._seed_book_ages(self._book_symbols)
+            else:
+                self._refresh_book_symbols()
+        symbol = self._book_scheduler.next_symbol()
+        if symbol is None:
             return -3  # not ready (no market rows yet) — NOT a failure
-        symbol = self._book_symbols[self._rr_index % len(self._book_symbols)]
-        self._rr_index += 1
+        attempt_ts = int(time.time() * 1000)
         try:
             # no ts argument: the client stamps receive time (S2.0)
             snap = await self.lbank.fetch_orderbook(
@@ -190,6 +320,7 @@ class Collector:
             log.warning("orderbook %s failed: %s", symbol, fmt_exc(exc))
             self.storage.save_health("lbank.orderbook", "error",
                                      f"{symbol}: {fmt_exc(exc)}")
+            self._book_scheduler.record_attempt(symbol, attempt_ts)
             return -4  # network/API error is NOT an empty/bad book
         ts_ms = snap.ts_ms
         if not snap.bids and not snap.asks:
@@ -203,11 +334,15 @@ class Collector:
             self._consecutive_bad += 1
             self.storage.save_quality("lbank.orderbook", "consecutive_empty",
                                       self._consecutive_bad, detail=symbol)
+            self._book_scheduler.record_attempt(symbol, attempt_ts)
             return -1
         stored = self.storage.save_orderbook(snap)
         if stored == 0:
             self.storage.save_quality("duplicates", "lbank_orderbook", 1,
                                       detail="rejected by UNIQUE(symbol, ts)")
+            self._book_scheduler.record_attempt(
+                symbol, attempt_ts, recv_ts_ms=snap.recv_ts_ms,
+                success=snap.ts_quality == "recv")
             return 0  # duplicate: neither a bad book nor a reset
         elif stored == -1:
             log.error("SANITY-REJECTED order book for %s at ts=%s "
@@ -218,11 +353,16 @@ class Collector:
             self._consecutive_bad += 1
             self.storage.save_quality("lbank.orderbook", "consecutive_empty",
                                       self._consecutive_bad, detail=symbol)
+            self._book_scheduler.record_attempt(symbol, attempt_ts)
             return -2
         self._consecutive_bad = 0
+        self._book_scheduler.record_attempt(
+            symbol, attempt_ts, recv_ts_ms=snap.recv_ts_ms,
+            success=snap.ts_quality == "recv")
         self._gap_tracker.observe(
             "lbank_orderbook", symbol, snap.ts_ms,
-            expected_interval_s("lbank_orderbook", self.settings),
+            self._book_scheduler.cadence_s(symbol)
+            or expected_interval_s("lbank_orderbook", self.settings),
             self.settings.gap_multiplier)
         return stored
 
@@ -514,6 +654,23 @@ class Collector:
                     if deleted:
                         quality_rows.append(
                             ("retention", f"{table}_downsampled", deleted, ""))
+            if self._book_scheduler:
+                statuses = self.book_schedule_status(now_ms)
+                fresh = sum(1 for st in statuses if not st.stale)
+                ages = [st.age_s for st in statuses if st.age_s is not None]
+                quality_rows.append(
+                    ("lbank.orderbook", "scheduled_symbols",
+                     len(statuses), "hot+baseline"))
+                quality_rows.append(
+                    ("lbank.orderbook", "fresh_symbols", fresh,
+                     f"stale_after_s={self.settings.book_stale_after_s:g}"))
+                quality_rows.append(
+                    ("lbank.orderbook", "stale_symbols",
+                     len(statuses) - fresh,
+                     f"stale_after_s={self.settings.book_stale_after_s:g}"))
+                if ages:
+                    quality_rows.append(
+                        ("lbank.orderbook", "max_book_age_s", max(ages), ""))
             for table in ("lbank_market", "lbank_orderbook"):
                 summary = self._gap_tracker.summary(table)
                 if summary["count"] > 0:
@@ -555,15 +712,49 @@ class Collector:
             elapsed = time.monotonic() - started
             await asyncio.sleep(max(0.0, self.settings.market_interval_s - elapsed))
 
-    async def _book_loop(self) -> None:
-        # pacing is enforced by the shared global limiter inside LBankClient
-        consecutive_bad = 0
+    async def _symbol_refresh_loop(self) -> None:
+        """Periodic instrument refresh (S2.2). The initial refresh is
+        done by run_forever; this loop only handles later refreshes.
+        Failures keep the previous universe and retry next cadence."""
         while True:
+            await asyncio.sleep(self.settings.symbol_refresh_interval_s)
+            try:
+                await self.refresh_symbols()
+                self.storage.save_health(
+                    "lbank.symbols", "ok",
+                    f"{len(self.symbols)} symbols")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.error("symbol refresh failed; keeping previous "
+                          "universe (%d symbols): %s",
+                          len(self.symbols), fmt_exc(exc))
+                self.storage.save_health(
+                    "lbank.symbols", "error", fmt_exc(exc)[:400])
+
+    async def _book_loop(self) -> None:
+        # The shared global limiter paces ALL requests; this loop also
+        # paces book requests to BOOK_REQUEST_BUDGET_RPS (default 0.9/s)
+        # so market/symbol/external calls keep headroom. Pacing is skipped
+        # when the global limiter is disabled (offline tests).
+        consecutive_bad = 0
+        pacing = self.settings.min_request_interval_s > 0
+        slot_interval = 1.0 / self.settings.book_request_budget_rps
+        while True:
+            scheduled = time.monotonic()
+            if pacing and self._next_book_slot_mono is not None:
+                delay = self._next_book_slot_mono - scheduled
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                    scheduled = time.monotonic()
             try:
                 code = await self.poll_one_book()
             except Exception as exc:  # noqa: BLE001
                 log.error("book loop failed: %s", fmt_exc(exc))
                 code = -4
+            if pacing and code != -3:
+                self._next_book_slot_mono = max(
+                    time.monotonic(), scheduled + slot_interval)
             if code == 1:
                 consecutive_bad = 0
             elif code == -3:  # top-N not ready; wait for the market loop
@@ -584,6 +775,7 @@ class Collector:
                         f"paused {pause:.0f}s")
                     await asyncio.sleep(pause)
                     consecutive_bad = 0
+                    self._next_book_slot_mono = None  # no catch-up burst
                     continue
             elif code == -4:
                 # if the circuit breaker is open, wait it out instead of
@@ -593,17 +785,22 @@ class Collector:
                 if remaining > 0:
                     await asyncio.sleep(
                         min(remaining, max(self.settings.book_pause_s, 0.05)))
+                    self._next_book_slot_mono = None  # no catch-up burst
                     continue
-            await asyncio.sleep(0.01)
+            if not pacing:
+                await asyncio.sleep(0.01)
 
     async def run_forever(self) -> None:
-        """Market + book loops, plus the independent external service
-        task when enabled. Cancellation (Ctrl-C / task cancel) stops all
-        loops cleanly; a crashing loop cancels the rest instead of
-        leaving a half-running collector."""
+        """Market + book + symbol-refresh loops, plus the independent
+        external service task when enabled. Cancellation (Ctrl-C / task
+        cancel) stops all loops cleanly; a crashing loop cancels the rest
+        instead of leaving a half-running collector."""
         await self.refresh_symbols()
+        self._symbol_task = asyncio.create_task(
+            self._symbol_refresh_loop(), name="symbols")
         tasks = [asyncio.create_task(self._market_loop(), name="market"),
-                 asyncio.create_task(self._book_loop(), name="orderbook")]
+                 asyncio.create_task(self._book_loop(), name="orderbook"),
+                 self._symbol_task]
         if self.settings.external_enable and self.ext_sources:
             self._external_task = asyncio.create_task(
                 self._external_loop(), name="external")

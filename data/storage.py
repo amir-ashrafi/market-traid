@@ -13,9 +13,11 @@ import time
 from pathlib import Path
 from typing import Iterable, Iterator, Optional, Sequence
 
+from data.categories import classify
+from data.external.mapping import normalize_symbol
 from data.models import (
     ExtFundingPoint, ExtOIPoint, MappingRecord, MarketSnapshot,
-    OrderBookSnapshot, SymbolInfo,
+    OrderBookLevel, OrderBookSnapshot, SymbolHistoryRecord, SymbolInfo,
 )
 
 EXTERNAL_LABEL = "external reference — NOT LBank data"
@@ -26,7 +28,20 @@ CREATE TABLE IF NOT EXISTS lbank_symbols (
     volume_tick REAL, min_order_volume REAL, max_order_volume REAL,
     min_order_cost REAL, max_leverage REAL,
     price_limit_upper REAL, price_limit_lower REAL,
-    need_suspend INTEGER DEFAULT 0
+    need_suspend INTEGER DEFAULT 0, is_present INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS symbol_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL, valid_from_ts INTEGER NOT NULL,
+    observed_ts INTEGER NOT NULL, base TEXT, category TEXT,
+    multiplier REAL NOT NULL DEFAULT 1.0, price_tick REAL,
+    volume_tick REAL, min_order_volume REAL, max_order_volume REAL,
+    min_order_cost REAL, max_leverage REAL,
+    price_limit_upper REAL, price_limit_lower REAL,
+    need_suspend INTEGER DEFAULT 0, instrument_status TEXT,
+    present INTEGER NOT NULL DEFAULT 1,
+    quality TEXT NOT NULL DEFAULT 'observed',
+    source TEXT NOT NULL DEFAULT 'instrument'
 );
 CREATE TABLE IF NOT EXISTS lbank_market (
     ts INTEGER, symbol TEXT, last_price REAL, marked_price REAL,
@@ -102,6 +117,7 @@ class Storage:
         self.conn.executescript(SCHEMA)
         self._migrate_orderbook_is_valid()
         self._migrate_symbols_need_suspend()
+        self._migrate_symbol_history()
         self._migrate_timestamp_columns()
         self._migrate_external_metadata()
         self._create_s2_indexes_and_views()
@@ -118,6 +134,66 @@ class Storage:
         if "need_suspend" not in cols:
             self.conn.execute(
                 "ALTER TABLE lbank_symbols ADD COLUMN need_suspend INTEGER DEFAULT 0")
+
+    def _migrate_symbol_history(self) -> None:
+        """S2.2: append-only symbol_history + current-universe presence.
+
+        Existing lbank_symbols rows are seeded into history once per symbol
+        with quality='legacy_seed_unknown_start' and valid_from taken from
+        the stored symbol ts (conservative: metadata is real, its true
+        start is unknown). Nothing is deleted or rewritten."""
+        cols = [r[1] for r in self.conn.execute(
+            "PRAGMA table_info(lbank_symbols)").fetchall()]
+        if "is_present" not in cols:
+            self.conn.execute(
+                "ALTER TABLE lbank_symbols "
+                "ADD COLUMN is_present INTEGER NOT NULL DEFAULT 1")
+        # SCHEMA creates symbol_history for new DBs; this also covers a
+        # pre-S2.2 DB where executescript has just created it empty.
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS symbol_history ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, "
+            "valid_from_ts INTEGER NOT NULL, observed_ts INTEGER NOT NULL, "
+            "base TEXT, category TEXT, multiplier REAL NOT NULL DEFAULT 1.0, "
+            "price_tick REAL, volume_tick REAL, min_order_volume REAL, "
+            "max_order_volume REAL, min_order_cost REAL, max_leverage REAL, "
+            "price_limit_upper REAL, price_limit_lower REAL, "
+            "need_suspend INTEGER DEFAULT 0, instrument_status TEXT, "
+            "present INTEGER NOT NULL DEFAULT 1, "
+            "quality TEXT NOT NULL DEFAULT 'observed', "
+            "source TEXT NOT NULL DEFAULT 'instrument')")
+        known = {r[0] for r in self.conn.execute(
+            "SELECT DISTINCT symbol FROM symbol_history")}
+        now_ms = int(time.time() * 1000)
+        seed_rows = []
+        for row in self.conn.execute(
+                "SELECT ts, symbol, base, price_tick, volume_tick, "
+                "min_order_volume, max_order_volume, min_order_cost, "
+                "max_leverage, price_limit_upper, price_limit_lower, "
+                "COALESCE(need_suspend, 0), COALESCE(is_present, 1) "
+                "FROM lbank_symbols"):
+            (ts, symbol, base, price_tick, volume_tick, min_vol, max_vol,
+             min_cost, max_lev, limit_up, limit_down, need_suspend,
+             is_present) = row
+            if symbol in known:
+                continue
+            valid_from = int(ts) if ts else now_ms
+            _base, multiplier = normalize_symbol(symbol)
+            seed_rows.append((
+                symbol, valid_from, valid_from, base,
+                classify(symbol), multiplier, price_tick, volume_tick,
+                min_vol, max_vol, min_cost, max_lev, limit_up, limit_down,
+                need_suspend, None, int(is_present),
+                "legacy_seed_unknown_start", "legacy_seed"))
+        if seed_rows:
+            self.conn.executemany(
+                "INSERT INTO symbol_history (symbol, valid_from_ts, "
+                "observed_ts, base, category, multiplier, price_tick, "
+                "volume_tick, min_order_volume, max_order_volume, "
+                "min_order_cost, max_leverage, price_limit_upper, "
+                "price_limit_lower, need_suspend, instrument_status, "
+                "present, quality, source) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", seed_rows)
 
     def _migrate_orderbook_is_valid(self) -> None:
         """One-time migration for DBs created before the order-book parsing
@@ -191,6 +267,9 @@ class Storage:
             ON lbank_orderbook(ts);
         CREATE INDEX IF NOT EXISTS idx_lbank_orderbook_valid_symbol_ts
             ON lbank_orderbook(symbol, ts) WHERE is_valid=1;
+        CREATE INDEX IF NOT EXISTS idx_lbank_orderbook_valid_symbol_recv
+            ON lbank_orderbook(symbol, recv_ts DESC)
+            WHERE is_valid=1 AND ts_quality='recv' AND recv_ts IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_data_quality_component_metric_ts
             ON data_quality(component, metric, ts);
         CREATE INDEX IF NOT EXISTS idx_collector_health_source_ts
@@ -201,6 +280,20 @@ class Storage:
             ON symbol_mapping(exchange, created_ts);
         CREATE INDEX IF NOT EXISTS idx_divergence_ts
             ON divergence_events(ts);
+        CREATE INDEX IF NOT EXISTS idx_symbol_history_symbol_valid
+            ON symbol_history(symbol, valid_from_ts DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_symbol_history_valid
+            ON symbol_history(valid_from_ts);
+        CREATE TRIGGER IF NOT EXISTS symbol_history_no_update
+        BEFORE UPDATE ON symbol_history
+        BEGIN
+            SELECT RAISE(ABORT, 'symbol_history is append-only');
+        END;
+        CREATE TRIGGER IF NOT EXISTS symbol_history_no_delete
+        BEFORE DELETE ON symbol_history
+        BEGIN
+            SELECT RAISE(ABORT, 'symbol_history is append-only');
+        END;
         CREATE VIEW IF NOT EXISTS lbank_orderbook_valid AS
             SELECT * FROM lbank_orderbook WHERE is_valid=1;
         CREATE VIEW IF NOT EXISTS lbank_market_recv AS
@@ -244,19 +337,198 @@ class Storage:
         self.conn.close()
 
     # --- LBank data ---
-    def save_symbols(self, symbols: Iterable[SymbolInfo], ts: Optional[int] = None) -> None:
-        ts = ts or int(time.time() * 1000)
-        rows = [(ts, s.symbol, s.base, s.price_tick, s.volume_tick, s.min_order_volume,
-                 s.max_order_volume, s.min_order_cost, s.max_leverage,
-                 s.price_limit_upper, s.price_limit_lower, s.need_suspend)
-                for s in symbols]
+    @staticmethod
+    def _history_values(
+            s: SymbolInfo, category_overrides: str = "") -> tuple:
+        """Comparable metadata tuple for change detection/history rows."""
+        _base, multiplier = normalize_symbol(s.symbol)
+        return (
+            s.base,
+            s.category or classify(s.symbol, category_overrides),
+            s.multiplier if s.multiplier and s.multiplier != 1.0 else multiplier,
+            s.price_tick, s.volume_tick, s.min_order_volume,
+            s.max_order_volume, s.min_order_cost, s.max_leverage,
+            s.price_limit_upper, s.price_limit_lower, int(s.need_suspend),
+            s.instrument_status, 1,
+        )
+
+    def _latest_symbol_history(self) -> dict[str, tuple]:
+        """Latest history metadata tuple per symbol (bounded by symbols)."""
+        if not self._table_exists("symbol_history"):
+            return {}
+        rows = self.conn.execute(
+            "SELECT h.symbol, h.base, h.category, h.multiplier, "
+            "h.price_tick, h.volume_tick, h.min_order_volume, "
+            "h.max_order_volume, h.min_order_cost, h.max_leverage, "
+            "h.price_limit_upper, h.price_limit_lower, h.need_suspend, "
+            "h.instrument_status, h.present FROM symbol_history h "
+            "JOIN (SELECT symbol, MAX(valid_from_ts) AS latest "
+            "      FROM symbol_history GROUP BY symbol) t "
+            "  ON t.symbol = h.symbol AND h.valid_from_ts = t.latest "
+            "WHERE h.id = (SELECT MAX(id) FROM symbol_history "
+            "              WHERE symbol = h.symbol "
+            "                AND valid_from_ts = h.valid_from_ts)").fetchall()
+        return {r[0]: tuple(r[1:]) for r in rows}
+
+    def save_symbols(
+            self, symbols: Iterable[SymbolInfo],
+            ts: Optional[int] = None,
+            category_overrides: str = "",
+            complete_universe: bool = True) -> dict[str, int]:
+        """Persist the current instrument universe + append history.
+
+        ``lbank_symbols`` remains the latest-known snapshot for existing
+        readers (with is_present marking disappearances), while every
+        metadata change, first appearance, disappearance, and reappearance
+        appends one immutable ``symbol_history`` row. Unchanged refreshes
+        append nothing. Returns history/current/absent counts."""
+        ts = int(ts or int(time.time() * 1000))
+        symbol_list = list(symbols)
+        # Last duplicate wins, deterministically, if an upstream payload
+        # ever repeats a symbol.
+        by_symbol = {s.symbol: s for s in symbol_list}
+        symbol_list = list(by_symbol.values())
+        latest = self._latest_symbol_history()
+        history_rows: list[tuple] = []
+        current_rows: list[tuple] = []
+        for s in symbol_list:
+            values = self._history_values(s, category_overrides)
+            current_rows.append((
+                ts, s.symbol, s.base, s.price_tick, s.volume_tick,
+                s.min_order_volume, s.max_order_volume, s.min_order_cost,
+                s.max_leverage, s.price_limit_upper, s.price_limit_lower,
+                int(s.need_suspend), 1))
+            if latest.get(s.symbol) != values:
+                history_rows.append((
+                    s.symbol, ts, ts, *values, "observed", "instrument"))
+        absent = 0
+        if complete_universe:
+            present = set(by_symbol)
+            for symbol, values in latest.items():
+                if symbol in present or not values[-1]:
+                    continue
+                absent_values = (*values[:-1], 0)
+                history_rows.append((
+                    symbol, ts, ts, *absent_values,
+                    "observed", "instrument"))
+                absent += 1
         with self._write_txn():
             self.conn.executemany(
-                "INSERT OR REPLACE INTO lbank_symbols "
+                "INSERT INTO lbank_symbols "
                 "(ts, symbol, base, price_tick, volume_tick, min_order_volume, "
                 " max_order_volume, min_order_cost, max_leverage, "
-                " price_limit_upper, price_limit_lower, need_suspend) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                " price_limit_upper, price_limit_lower, need_suspend, "
+                " is_present) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(symbol) DO UPDATE SET "
+                "ts=excluded.ts, base=excluded.base, "
+                "price_tick=excluded.price_tick, "
+                "volume_tick=excluded.volume_tick, "
+                "min_order_volume=excluded.min_order_volume, "
+                "max_order_volume=excluded.max_order_volume, "
+                "min_order_cost=excluded.min_order_cost, "
+                "max_leverage=excluded.max_leverage, "
+                "price_limit_upper=excluded.price_limit_upper, "
+                "price_limit_lower=excluded.price_limit_lower, "
+                "need_suspend=excluded.need_suspend, is_present=1",
+                current_rows)
+            if absent:
+                self.conn.executemany(
+                    "UPDATE lbank_symbols SET is_present=0 WHERE symbol=?",
+                    [(r[0],) for r in history_rows if r[-3] == 0])
+            if history_rows:
+                self.conn.executemany(
+                    "INSERT INTO symbol_history (symbol, valid_from_ts, "
+                    "observed_ts, base, category, multiplier, price_tick, "
+                    "volume_tick, min_order_volume, max_order_volume, "
+                    "min_order_cost, max_leverage, price_limit_upper, "
+                    "price_limit_lower, need_suspend, instrument_status, "
+                    "present, quality, source) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    history_rows)
+        return {"history_rows": len(history_rows),
+                "current_symbols": len(symbol_list),
+                "absent_symbols": absent}
+
+    @staticmethod
+    def _row_to_history(row: Sequence) -> SymbolHistoryRecord:
+        return SymbolHistoryRecord(
+            symbol=row[0], valid_from_ts_ms=int(row[1]),
+            observed_ts_ms=int(row[2]), base=row[3] or "",
+            category=row[4], multiplier=float(row[5] or 1.0),
+            price_tick=float(row[6] or 0.0),
+            volume_tick=float(row[7] or 0.0),
+            min_order_volume=float(row[8] or 0.0),
+            max_order_volume=float(row[9] or 0.0),
+            min_order_cost=float(row[10] or 0.0),
+            max_leverage=float(row[11] or 0.0),
+            price_limit_upper=float(row[12] or 0.0),
+            price_limit_lower=float(row[13] or 0.0),
+            need_suspend=int(row[14] or 0),
+            instrument_status=row[15], present=bool(row[16]),
+            quality=row[17] or "observed", source=row[18] or "instrument")
+
+    _HISTORY_COLS = (
+        "symbol, valid_from_ts, observed_ts, base, category, multiplier, "
+        "price_tick, volume_tick, min_order_volume, max_order_volume, "
+        "min_order_cost, max_leverage, price_limit_upper, "
+        "price_limit_lower, need_suspend, instrument_status, present, "
+        "quality, source")
+
+    def symbol_history_as_of(
+            self, symbol: str, as_of_ts_ms: int
+    ) -> Optional[SymbolHistoryRecord]:
+        """Point-in-time metadata: latest version observed at/before
+        ``as_of_ts_ms``. Future versions are never returned."""
+        if not self._table_exists("symbol_history"):
+            return None
+        row = self.conn.execute(
+            f"SELECT {self._HISTORY_COLS} FROM symbol_history "
+            "WHERE symbol=? AND valid_from_ts<=? "
+            "ORDER BY valid_from_ts DESC, id DESC LIMIT 1",
+            (symbol, int(as_of_ts_ms))).fetchone()
+        return self._row_to_history(row) if row else None
+
+    def symbols_as_of(
+            self, as_of_ts_ms: int, present_only: bool = True
+    ) -> list[SymbolHistoryRecord]:
+        """Point-in-time universe at ``as_of_ts_ms`` (no look-ahead)."""
+        if not self._table_exists("symbol_history"):
+            return []
+        rows = self.conn.execute(
+            f"SELECT {self._HISTORY_COLS} FROM symbol_history h "
+            "WHERE h.valid_from_ts<=? AND h.id = ("
+            "  SELECT id FROM symbol_history "
+            "  WHERE symbol=h.symbol AND valid_from_ts<=? "
+            "  ORDER BY valid_from_ts DESC, id DESC LIMIT 1) "
+            "ORDER BY h.symbol",
+            (int(as_of_ts_ms), int(as_of_ts_ms))).fetchall()
+        records = [self._row_to_history(r) for r in rows]
+        return [r for r in records if r.present] if present_only else records
+
+    def symbol_history_coverage(self) -> dict[str, object]:
+        """Coverage summary for report/dashboard (read-only safe)."""
+        out: dict[str, object] = {
+            "rows": 0, "symbols": 0, "present": 0, "absent": 0,
+            "first_valid_from_ts": None, "last_valid_from_ts": None,
+            "quality": {},
+        }
+        if not self._table_exists("symbol_history"):
+            return out
+        rows, symbols, first, last = self.conn.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT symbol), "
+            "MIN(valid_from_ts), MAX(valid_from_ts) "
+            "FROM symbol_history").fetchone()
+        latest = self._latest_symbol_history()
+        out.update(
+            rows=int(rows or 0), symbols=int(symbols or 0),
+            present=sum(1 for v in latest.values() if v[-1]),
+            absent=sum(1 for v in latest.values() if not v[-1]),
+            first_valid_from_ts=first, last_valid_from_ts=last,
+            quality={q: int(n) for q, n in self.conn.execute(
+                "SELECT quality, COUNT(*) FROM symbol_history "
+                "GROUP BY quality ORDER BY quality")},
+        )
+        return out
 
     def _last_funding(self, symbol: str):
         """Latest stored (ts, funding_rate, next_fee_time_ms) for a symbol,
@@ -352,6 +624,125 @@ class Storage:
             "FROM lbank_orderbook").fetchone()
         return {"total": total, "valid": valid, "invalid": total - valid}
 
+    def latest_book_analytics(
+            self, now_ms: Optional[int] = None,
+            stale_after_s: float = 90.0, limit: int = 1000) -> list:
+        """Latest valid recv-stamped book analytics per symbol.
+
+        Legacy request-start books are excluded; stale books are returned
+        with ``stale=True`` rather than hidden or treated as fresh."""
+        from data.book_analytics import analyze_orderbook
+
+        if not self._table_exists("lbank_orderbook"):
+            return []
+        cols = [r[1] for r in self.conn.execute(
+            "PRAGMA table_info(lbank_orderbook)").fetchall()]
+        if "recv_ts" not in cols or "ts_quality" not in cols:
+            return []
+        now_ms = int(now_ms or int(time.time() * 1000))
+        rows = self.conn.execute(
+            "SELECT symbol, ts, depth, payload, request_ts, recv_ts, "
+            "ts_quality FROM lbank_orderbook o "
+            "WHERE is_valid=1 AND ts_quality='recv' AND recv_ts IS NOT NULL "
+            "AND o.rowid = (SELECT rowid FROM lbank_orderbook "
+            "               WHERE symbol=o.symbol AND is_valid=1 "
+            "                 AND ts_quality='recv' "
+            "                 AND recv_ts IS NOT NULL "
+            "               ORDER BY recv_ts DESC, rowid DESC LIMIT 1) "
+            "ORDER BY symbol LIMIT ?", (int(limit),)).fetchall()
+        out = []
+        for symbol, ts, depth, payload, request_ts, recv_ts, quality in rows:
+            try:
+                data = json.loads(payload or "{}")
+            except (TypeError, ValueError):
+                continue
+
+            def levels(side: object) -> tuple[OrderBookLevel, ...]:
+                parsed = []
+                for lv in side if isinstance(side, list) else []:
+                    if isinstance(lv, (list, tuple)) and len(lv) >= 2:
+                        parsed.append(OrderBookLevel(
+                            price=float(lv[0]), volume=float(lv[1]),
+                            orders=lv[2] if len(lv) > 2 else None))
+                return tuple(parsed)
+
+            snap = OrderBookSnapshot(
+                symbol=symbol, ts_ms=int(ts), depth=int(depth or 0),
+                bids=levels(data.get("bids")), asks=levels(data.get("asks")),
+                request_ts_ms=request_ts, recv_ts_ms=int(recv_ts),
+                ts_quality=quality)
+            analytics = analyze_orderbook(snap, now_ms, stale_after_s)
+            if analytics is not None:
+                out.append(analytics)
+        return out
+
+    def book_age_distribution(
+            self, now_ms: Optional[int] = None,
+            stale_after_s: float = 90.0) -> dict[str, object]:
+        """Latest-book age/cadence distribution across symbols.
+
+        Cadence is the interval between the two latest valid recv-stamped
+        books per symbol. Symbols whose latest book is legacy-only are
+        counted as unknown/stale, never fresh."""
+        now_ms = int(now_ms or int(time.time() * 1000))
+        out: dict[str, object] = {
+            "symbols": 0, "fresh": 0, "stale": 0, "unknown": 0,
+            "age_median_s": None, "age_p90_s": None, "age_max_s": None,
+            "cadence_median_s": None, "cadence_p90_s": None,
+            "cadence_max_s": None, "stale_after_s": stale_after_s,
+        }
+        if not self._table_exists("lbank_orderbook"):
+            return out
+        cols = [r[1] for r in self.conn.execute(
+            "PRAGMA table_info(lbank_orderbook)").fetchall()]
+        valid_cond = "is_valid=1" if "is_valid" in cols else "1=1"
+        symbols = [r[0] for r in self.conn.execute(
+            f"SELECT DISTINCT symbol FROM lbank_orderbook WHERE {valid_cond}")]
+        ages: list[float] = []
+        cadences: list[float] = []
+        unknown = 0
+        if "recv_ts" in cols and "ts_quality" in cols:
+            latest: dict[str, list[int]] = {}
+            for symbol, recv_ts in self.conn.execute(
+                    "SELECT symbol, recv_ts FROM ("
+                    "  SELECT symbol, recv_ts, ROW_NUMBER() OVER ("
+                    "    PARTITION BY symbol ORDER BY recv_ts DESC, rowid DESC"
+                    "  ) AS rn FROM lbank_orderbook "
+                    f"  WHERE {valid_cond} AND ts_quality='recv' "
+                    "    AND recv_ts IS NOT NULL"
+                    ") WHERE rn<=2"):
+                latest.setdefault(symbol, []).append(int(recv_ts))
+            for symbol in symbols:
+                stamps = sorted(latest.get(symbol, []), reverse=True)
+                if not stamps:
+                    unknown += 1
+                    continue
+                ages.append(max(0.0, (now_ms - stamps[0]) / 1000.0))
+                if len(stamps) > 1 and stamps[0] > stamps[1]:
+                    cadences.append((stamps[0] - stamps[1]) / 1000.0)
+        else:
+            unknown = len(symbols)
+
+        def pct(values: list[float], q: float) -> Optional[float]:
+            if not values:
+                return None
+            ordered = sorted(values)
+            idx = min(len(ordered) - 1,
+                      max(0, int(round(q * (len(ordered) - 1)))))
+            return ordered[idx]
+
+        fresh = sum(1 for age in ages if age <= stale_after_s)
+        out.update(
+            symbols=len(symbols), fresh=fresh,
+            stale=(len(ages) - fresh) + unknown, unknown=unknown,
+            age_median_s=pct(ages, 0.5), age_p90_s=pct(ages, 0.9),
+            age_max_s=max(ages) if ages else None,
+            cadence_median_s=pct(cadences, 0.5),
+            cadence_p90_s=pct(cadences, 0.9),
+            cadence_max_s=max(cadences) if cadences else None,
+        )
+        return out
+
     def compact_orderbook(self, before_ts_ms: int) -> int:
         """Retention/compaction: delete order-book snapshots older than
         before_ts_ms. Disabled by default (settings.orderbook_retention_s=0)."""
@@ -387,7 +778,8 @@ class Storage:
         for name, size in rows:
             base = name
             for tbl in ("lbank_market", "lbank_funding", "lbank_orderbook",
-                        "lbank_symbols", "ext_oi", "ext_funding"):
+                        "lbank_symbols", "symbol_history", "ext_oi",
+                        "ext_funding"):
                 if name.startswith(tbl) or name == tbl:
                     base = tbl
                     break
@@ -541,7 +933,8 @@ class Storage:
 
     def row_counts(self) -> dict[str, int]:
         out: dict[str, int] = {}
-        for table in ("lbank_symbols", "lbank_market", "lbank_orderbook",
+        for table in ("lbank_symbols", "symbol_history", "lbank_market",
+                      "lbank_orderbook",
                       "lbank_funding", "ext_oi", "ext_funding", "symbol_mapping",
                       "divergence_events", "data_quality", "collector_health"):
             out[table] = (self.conn.execute(

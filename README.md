@@ -38,11 +38,18 @@ cadence (~33s effective). The collector now runs two independent loops:
 
 - **marketData loop**: one bulk request every `MARKET_INTERVAL_S` (10s) for all
   symbols — price/volume/funding refresh stays fast.
-- **order-book loop**: round-robin over the top-`DEEP_BOOK_SYMBOLS` symbols by
-  24h turnover, paced by the same global 1 req/s limiter, so total request
-  rate never exceeds the mandated cap. Per-symbol book cadence ≈
-  `deep_book_symbols / (rate − market bulk share)` ≈ **22s** at defaults
-  (20 symbols, 1 req/s, 10s market interval).
+- **order-book loop (S2.2 two-tier scheduler)**: hot detector candidates
+  (`HOT_BOOK_SYMBOLS`, default 3; ranked by turnover plus volume/price
+  change) share `HOT_BOOK_BUDGET_SHARE` (default 50%) of the book budget
+  (`BOOK_REQUEST_BUDGET_RPS`, default 0.9 req/s), while baseline symbols
+  (`DEEP_BOOK_SYMBOLS`, default 20 by turnover) share the rest. At defaults
+  hot cadence is ≈ **6.7s/symbol** and baseline ≈ **44.4s/symbol**, inside
+  the same global 1 req/s limiter (market bulk call keeps ~0.1 req/s).
+  Scheduling is deterministic weighted-fair (stride scheduling): long-run
+  shares match the configured budget and no scheduled symbol starves.
+- **symbol loop (S2.2)**: the instrument list refreshes every
+  `SYMBOL_REFRESH_INTERVAL_S` (default 1h) through the resilience layer.
+  Failures keep the previous universe and never stall market/book loops.
 - **Order-book validity**: empty or crossed books are NEVER stored; empty
   books are counted (`empty_payload`) and after 5 consecutive the book loop
   pauses (`BOOK_PAUSE_S`, 5 min) and the pause is flagged in `report.py`.
@@ -112,14 +119,36 @@ machine), and every row is stored in `ext_*` tables labeled
 - `report.py` opens the DB **read-only** (no schema, no migrations) and
   summarizes external rows by source/quality.
 
+## Symbol history + book analytics (S2.2)
+
+- **Append-only `symbol_history`**: every instrument metadata change
+  (tick sizes, limits, leverage, `needSuspend`, category, contract
+  multiplier, status when known), first appearance, disappearance, and
+  reappearance appends one immutable row; unchanged refreshes append
+  nothing. `lbank_symbols` remains the latest-known snapshot with
+  `is_present` marking disappearances. Existing DBs are seeded from
+  `lbank_symbols` with `quality='legacy_seed_unknown_start'` (metadata is
+  real, its true start is unknown; nothing is deleted).
+- **Point-in-time lookup**: `Storage.symbol_history_as_of(symbol, ts)` /
+  `symbols_as_of(ts)` return the latest version with `valid_from<=ts`, so
+  future backtests cannot look ahead or suffer survivorship bias from
+  delisted symbols vanishing.
+- **Book age/staleness**: scheduler status, dashboard, and `report.py`
+  expose per-symbol tier, target cadence, last receive time, age, and an
+  explicit stale flag (`BOOK_STALE_AFTER_S`, default 90s). Symbols with no
+  recv-stamped valid book are stale with unknown age, never fresh.
+- **Analytics helpers** (`data/book_analytics.py`): spread, spread bps,
+  bid/ask/total depth, and imbalance computed only from valid
+  recv-stamped books. This is data-layer readiness, not a signal engine.
+
 ## Order-book resolution limit (read before using pump/dump signals)
 
-At the mandated 1 req/s sequential pacing with `DEEP_BOOK_SYMBOLS=20`, each
-deep-book symbol is refreshed roughly once per **~22 seconds** (see decoupled
-loops above). Consequences:
+At the mandated 1 req/s sequential pacing, S2.2 defaults refresh hot
+symbols roughly every **~6.7 seconds** and baseline symbols every
+**~44.4 seconds** (see decoupled loops above). Consequences:
 
 - Order-book imbalance / wall detection **lags fast moves**; a pump that
-  completes in <22 s may never show a coherent book state.
+  completes inside one cadence may never show a coherent book state.
 - Price/volume/funding for ALL symbols refresh every market cycle (~10 s) via
   one `marketData` request, so price-level detection is much faster than
   book-level.
@@ -132,8 +161,8 @@ loops above). Consequences:
 
 - Gap detection per symbol with **per-table expected intervals** — market:
   `GAP_MULTIPLIER x MARKET_INTERVAL_S` (default 3x10s = 30s); orderbook:
-  `GAP_MULTIPLIER x deep_book_symbols / (request rate - 1/MARKET_INTERVAL_S)`
-  (default 3x~22s = ~67s) — stored in `data_quality` and summarized in
+  baseline-tier cadence (default ~44.4s; incremental checks use each
+  symbol's actual tier cadence) — stored in `data_quality` and summarized in
   `report.py` (total, worst 10 symbols by total gap time, longest, cause
   split routine / downtime / error-overlap). Orderbook gaps use valid rows
   only.
@@ -168,9 +197,11 @@ and bounded (time windows / row limits) to stay light on a large DB.
 
 Pages: collector health (uptime, last cycle, failed cycles by error type,
 cycles/hour); data quality (rows/table, DB size, growth/day, worst-10 gap
-summary, duplicate rate, invalid order-book rows); symbols (search/filter,
+summary, duplicate rate, invalid order-book rows, book age/cadence
+distribution, symbol-history coverage); symbols (search/filter,
 category, last price, 24h volume, funding rate + 4h/8h interval from
 `positionFeeTime`); symbol detail (price chart + latest valid order-book
-snapshot with depth chart and imbalance); external reference status. All
+snapshot with depth chart, imbalance, spread/depth, and stale flag);
+external reference status. All
 order-book views use `is_valid=1` rows only, and external OI is labeled
 "external reference — NOT LBank data" and shown as disabled/not live-verified.

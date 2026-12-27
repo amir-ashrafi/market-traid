@@ -297,11 +297,14 @@ def test_orderbook_expected_interval_includes_market_bulk_share():
     s = Settings(min_request_interval_s=1.0, market_interval_s=10.0,
                  deep_book_symbols=20)
     assert expected_interval_s("lbank_market", s) == 10.0
-    # book rate = 1 req/s - 1/10 req/s = 0.9 req/s -> 20 / 0.9
-    assert abs(expected_interval_s("lbank_orderbook", s) - 20 / 0.9) < 1e-9
+    # S2.2: book budget 0.9 req/s, baseline tier gets half -> 20 / 0.45
+    assert abs(expected_interval_s("lbank_orderbook", s) - 20 / 0.45) < 1e-9
 
-    starved = Settings(min_request_interval_s=1.0, market_interval_s=1.0)
-    assert expected_interval_s("lbank_orderbook", starved) == float("inf")
+    # A market interval that leaves no room for books inside the global
+    # rate is rejected at settings validation time.
+    import pytest
+    with pytest.raises(ValueError):
+        Settings(min_request_interval_s=1.0, market_interval_s=1.0)
 
 
 def test_report_disk_estimate_uses_measured_rates_and_monthly(tmp_path):

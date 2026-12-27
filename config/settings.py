@@ -170,16 +170,34 @@ class Settings:
     )
 
     # --- data collection ---
+    # S2.2 two-tier book scheduler: DEEP_BOOK_SYMBOLS is the baseline tier
+    # size; HOT_BOOK_SYMBOLS detector candidates share HOT_BOOK_BUDGET_SHARE
+    # of BOOK_REQUEST_BUDGET_RPS, baseline symbols share the rest. Defaults:
+    # 0.9 req/s books (leaving ~0.1 req/s for the 10s market bulk call in
+    # the global 1 req/s budget), 3 hot at ~6.7s, 20 baseline at ~44.4s.
     deep_book_symbols: int = field(default_factory=lambda: _env_int("DEEP_BOOK_SYMBOLS", 20))
+    hot_book_symbols: int = field(default_factory=lambda: _env_int("HOT_BOOK_SYMBOLS", 3))
+    book_request_budget_rps: float = field(
+        default_factory=lambda: _env_float("BOOK_REQUEST_BUDGET_RPS", 0.9))
+    hot_book_budget_share: float = field(
+        default_factory=lambda: _env_float("HOT_BOOK_BUDGET_SHARE", 0.5))
+    # A recv-stamped book older than this is explicitly stale for
+    # analytics/reporting. Default covers the ~44s baseline cadence.
+    book_stale_after_s: float = field(
+        default_factory=lambda: _env_float("BOOK_STALE_AFTER_S", 90.0))
+    # Instrument universe refresh cadence during --loop (feeds the
+    # append-only symbol_history). Failures keep the previous universe.
+    symbol_refresh_interval_s: float = field(
+        default_factory=lambda: _env_float("SYMBOL_REFRESH_INTERVAL_S", 3600.0))
     orderbook_depth: int = field(default_factory=lambda: _env_int("ORDERBOOK_DEPTH", 10))
     db_path: Path = field(default_factory=lambda: REPO_ROOT / "data" / "bot.db")
 
     # --- data quality (Stage 1 additions) ---
     # Decoupled loops: marketData is ONE bulk request every market_interval_s;
-    # order-book requests run round-robin over top-N through the SAME global
-    # limiter (min_request_interval_s), so books get
-    # (1 - 1/(market_interval_s * rate)) of the budget and per-symbol cadence
-    # is ~= deep_book_symbols / (rate - 1/market_interval_s).
+    # order-book requests run through the SAME global limiter
+    # (min_request_interval_s) under the two-tier scheduler above. The book
+    # budget must leave room for the market bulk call inside the global
+    # sequential rate (validated below when pacing is enabled).
     market_interval_s: float = field(
         default_factory=lambda: _env_float("MARKET_INTERVAL_S", 10.0)
     )
@@ -237,8 +255,24 @@ class Settings:
         check(self.divergence_threshold >= 0, "DIVERGENCE_THRESHOLD must be >= 0")
         check(self.divergence_sustain_s >= 0, "DIVERGENCE_SUSTAIN_S must be >= 0")
         check(self.deep_book_symbols >= 1, "DEEP_BOOK_SYMBOLS must be >= 1")
+        check(self.hot_book_symbols >= 0,
+              "HOT_BOOK_SYMBOLS must be >= 0 (0 disables the hot tier)")
+        check(self.book_request_budget_rps > 0,
+              "BOOK_REQUEST_BUDGET_RPS must be > 0")
+        check(0.0 < self.hot_book_budget_share < 1.0,
+              "HOT_BOOK_BUDGET_SHARE must be in (0, 1)")
+        check(self.book_stale_after_s > 0, "BOOK_STALE_AFTER_S must be > 0")
+        check(self.symbol_refresh_interval_s > 0,
+              "SYMBOL_REFRESH_INTERVAL_S must be > 0")
         check(self.orderbook_depth >= 1, "ORDERBOOK_DEPTH must be >= 1")
         check(self.market_interval_s > 0, "MARKET_INTERVAL_S must be > 0")
+        if self.min_request_interval_s > 0:
+            global_rate = 1.0 / self.min_request_interval_s
+            market_share = 1.0 / self.market_interval_s
+            check(self.book_request_budget_rps + market_share
+                  <= global_rate + 1e-9,
+                  "BOOK_REQUEST_BUDGET_RPS + 1/MARKET_INTERVAL_S must fit "
+                  "inside the global 1/MIN_REQUEST_INTERVAL_S request rate")
         check(self.gap_multiplier >= 1, "GAP_MULTIPLIER must be >= 1")
         check(self.book_pause_s >= 0, "BOOK_PAUSE_S must be >= 0")
         check(self.orderbook_retention_s >= 0, "ORDERBOOK_RETENTION_S must be >= 0")

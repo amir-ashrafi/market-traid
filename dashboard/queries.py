@@ -16,11 +16,14 @@ from typing import Any, Optional
 
 from data.categories import classify
 from data.quality import expected_interval_s
-from data.storage import EXTERNAL_LABEL
+from data.book_analytics import analyze_orderbook, is_book_stale
+from data.models import OrderBookLevel, OrderBookSnapshot
+from data.storage import EXTERNAL_LABEL, Storage
 
 # Tables surfaced on the data-quality page (same set the collector maintains).
 ROW_COUNT_TABLES = (
-    "lbank_symbols", "lbank_market", "lbank_orderbook", "lbank_funding",
+    "lbank_symbols", "symbol_history", "lbank_market", "lbank_orderbook",
+    "lbank_funding",
     "ext_oi", "ext_funding", "symbol_mapping", "divergence_events",
     "data_quality", "collector_health",
 )
@@ -226,10 +229,16 @@ def data_quality(conn: sqlite3.Connection, db_path: str | Path,
         invalid_books = int(conn.execute(
             "SELECT COUNT(*) FROM lbank_orderbook WHERE is_valid=0").fetchone()[0])
 
+    storage_view = object.__new__(Storage)
+    storage_view.conn = conn
+    storage_view.read_only = True
     return {"counts": counts, "db_size_bytes": size,
             "growth": growth, "gaps": gaps, "duplicates": duplicates,
             "book_total": book_total, "book_invalid": invalid_books,
             "book_valid": book_total - invalid_books,
+            "book_age": storage_view.book_age_distribution(
+                now_ms, s.book_stale_after_s),
+            "symbol_history": storage_view.symbol_history_coverage(),
             "gap_window_s": gap_window_s}
 
 
@@ -315,22 +324,62 @@ def _parse_book_payload(payload: Optional[str]) -> tuple[list[dict], list[dict]]
 
 def latest_valid_orderbook(conn: sqlite3.Connection, symbol: str,
                            now_ms: Optional[int] = None) -> Optional[dict]:
-    """Latest is_valid=1 snapshot only (legacy invalid rows are ignored)."""
+    """Latest is_valid=1 snapshot only (legacy invalid rows are ignored).
+
+    S2.2: age/staleness use recv_ts; legacy request-start books are
+    explicitly stale with unknown age, and spread/depth analytics are
+    computed only for recv-stamped books."""
     if not _table_exists(conn, "lbank_orderbook"):
         return None
+    from config.settings import get_settings
+
+    stale_after_s = get_settings().book_stale_after_s
     now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(lbank_orderbook)")]
+    recv_expr = "recv_ts" if "recv_ts" in cols else "NULL AS recv_ts"
+    quality_expr = ("ts_quality" if "ts_quality" in cols
+                    else "'request_start' AS ts_quality")
+    request_expr = "request_ts" if "request_ts" in cols else "NULL AS request_ts"
     row = conn.execute(
-        "SELECT ts, depth, best_bid, best_ask, mid, imbalance, payload "
+        f"SELECT ts, depth, best_bid, best_ask, mid, imbalance, payload, "
+        f"{recv_expr}, {quality_expr}, {request_expr} "
         "FROM lbank_orderbook WHERE symbol=? AND is_valid=1 "
         "ORDER BY ts DESC LIMIT 1", (symbol,)).fetchone()
     if row is None:
         return None
     bids, asks = _parse_book_payload(row["payload"])
-    return {"ts": row["ts"], "depth": row["depth"],
+    recv_ts = row["recv_ts"] if row["ts_quality"] == "recv" else None
+    age_s = (max(0.0, (now_ms - recv_ts) / 1000.0)
+             if recv_ts is not None else None)
+    analytics = None
+    if recv_ts is not None:
+        def levels(items: list[dict]) -> tuple[OrderBookLevel, ...]:
+            return tuple(
+                OrderBookLevel(price=float(lv["price"]),
+                               volume=float(lv["volume"]),
+                               orders=lv.get("orders"))
+                for lv in items
+                if lv.get("price") is not None
+                and lv.get("volume") is not None)
+        analytics = analyze_orderbook(
+            OrderBookSnapshot(
+                symbol=symbol, ts_ms=row["ts"], depth=row["depth"] or 0,
+                bids=levels(bids), asks=levels(asks),
+                request_ts_ms=row["request_ts"], recv_ts_ms=recv_ts,
+                ts_quality=row["ts_quality"]),
+            now_ms, stale_after_s)
+    return {"ts": row["ts"], "recv_ts": recv_ts,
+            "ts_quality": row["ts_quality"], "depth": row["depth"],
             "best_bid": row["best_bid"], "best_ask": row["best_ask"],
             "mid": row["mid"], "imbalance": row["imbalance"],
-            "bids": bids, "asks": asks,
-            "age_s": max(0.0, (now_ms - row["ts"]) / 1000.0)}
+            "spread": analytics.spread if analytics else None,
+            "spread_bps": analytics.spread_bps if analytics else None,
+            "bid_depth": analytics.bid_depth if analytics else None,
+            "ask_depth": analytics.ask_depth if analytics else None,
+            "total_depth": analytics.total_depth if analytics else None,
+            "bids": bids, "asks": asks, "age_s": age_s,
+            "stale": is_book_stale(recv_ts, now_ms, stale_after_s),
+            "stale_after_s": stale_after_s}
 
 
 def external_status(conn: sqlite3.Connection) -> dict[str, Any]:

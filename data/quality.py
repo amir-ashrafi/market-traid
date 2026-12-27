@@ -91,22 +91,29 @@ def _make_session(conn, table: str, valid_only: bool, start: int, end: int,
 
 
 def expected_interval_s(table: str, settings) -> float:
-    """Per-table expected polling interval (owner-specified formulas):
-    - lbank_market:    one bulk request every settings.market_interval_s
-    - lbank_orderbook: round-robin over N symbols at the rate left over after
-                       the market bulk call: N / (rate - 1/market_interval_s)
-                       where rate = 1/min_request_interval_s"""
+    """Per-table expected polling interval:
+    - lbank_market: one bulk request every settings.market_interval_s
+    - lbank_orderbook: S2.2 baseline-tier cadence (the slowest scheduled
+      tier, so gap detection does not false-alarm on baseline symbols):
+      deep_book_symbols / baseline_rate, where baseline_rate is the
+      non-hot share of BOOK_REQUEST_BUDGET_RPS, capped by the rate left
+      after the market bulk call inside the global limiter."""
     from config.settings import Settings  # noqa: F401  (typing only)
 
     if table == "lbank_market":
         return settings.market_interval_s
     if table == "lbank_orderbook":
-        rate = 1.0 / max(settings.min_request_interval_s, 1e-9)
-        market_share = 1.0 / max(settings.market_interval_s, 1e-9)
-        book_rate = rate - market_share
-        if book_rate <= 0:
+        budget = settings.book_request_budget_rps
+        if settings.min_request_interval_s > 0:
+            rate = 1.0 / settings.min_request_interval_s
+            market_share = 1.0 / max(settings.market_interval_s, 1e-9)
+            budget = min(budget, rate - market_share)
+        if budget <= 0:
             return float("inf")  # market bulk call consumes the whole budget
-        return settings.deep_book_symbols / book_rate
+        baseline_share = (1.0 - settings.hot_book_budget_share
+                          if settings.hot_book_symbols > 0 else 1.0)
+        baseline_rate = budget * baseline_share
+        return settings.deep_book_symbols / baseline_rate
     raise ValueError(f"table must be one of {GAP_TABLES}")
 
 

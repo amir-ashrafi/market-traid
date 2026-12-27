@@ -23,6 +23,45 @@ class SymbolInfo:
     # Raw needSuspend flag from /instrument (persisted for delisting audits;
     # marketData omits non-active symbols silently).
     need_suspend: int = 0
+    # S2.2 symbol-history inputs. category is filled by the collector using
+    # CATEGORY_OVERRIDES; multiplier is the contract-size prefix multiplier
+    # (1000PEPE -> 1000); instrument_status is the latest marketData status
+    # when known. All optional so older callers/fixtures keep working.
+    category: Optional[str] = None
+    multiplier: float = 1.0
+    instrument_status: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class SymbolHistoryRecord:
+    """One append-only instrument-metadata version (S2.2).
+
+    ``valid_from_ts_ms`` is when this version was first observed (receive
+    time for new refreshes); point-in-time lookup returns the latest
+    version with valid_from <= as-of time, so backtests cannot look ahead.
+    ``present=False`` records a symbol disappearing from the instrument
+    list. Legacy seeds use quality='legacy_seed_unknown_start': the stored
+    metadata is real, but when it first became true is unknown."""
+
+    symbol: str
+    valid_from_ts_ms: int
+    observed_ts_ms: int
+    base: str
+    category: Optional[str]
+    multiplier: float
+    price_tick: float
+    volume_tick: float
+    min_order_volume: float
+    max_order_volume: float
+    min_order_cost: float
+    max_leverage: float
+    price_limit_upper: float
+    price_limit_lower: float
+    need_suspend: int
+    instrument_status: Optional[str]
+    present: bool
+    quality: str  # observed | legacy_seed_unknown_start
+    source: str = "instrument"
 
 
 @dataclass(frozen=True)
@@ -83,6 +122,28 @@ class OrderBookSnapshot:
         if bb is None or ba is None:
             return None
         return (bb + ba) / 2
+
+    @property
+    def spread(self) -> Optional[float]:
+        bb, ba = self.best_bid, self.best_ask
+        if bb is None or ba is None:
+            return None
+        return ba - bb
+
+    @property
+    def spread_bps(self) -> Optional[float]:
+        spread, mid = self.spread, self.mid
+        if spread is None or mid is None or mid <= 0:
+            return None
+        return spread / mid * 10_000.0
+
+    def bid_depth(self, levels: Optional[int] = None) -> float:
+        use = self.depth if levels is None else max(1, int(levels))
+        return sum(lv.volume for lv in self.bids[:use] if lv.volume > 0)
+
+    def ask_depth(self, levels: Optional[int] = None) -> float:
+        use = self.depth if levels is None else max(1, int(levels))
+        return sum(lv.volume for lv in self.asks[:use] if lv.volume > 0)
 
     def imbalance(self, levels: int) -> Optional[float]:
         """(bid_vol - ask_vol) / (bid_vol + ask_vol) over top `levels` levels."""

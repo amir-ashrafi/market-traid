@@ -204,6 +204,35 @@ def page_quality() -> None:
         else:
             st.success("No gaps in window.")
 
+    st.markdown("#### Order-book age / cadence (latest valid recv-stamped "
+                "book per symbol)")
+    age = q.get("book_age") or {}
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Book symbols fresh / stale",
+              f"{age.get('fresh', 0)} / {age.get('stale', 0)}")
+    c2.metric("Median book age",
+              f"{age['age_median_s']:.0f}s"
+              if age.get("age_median_s") is not None else "—")
+    c3.metric("p90 book age",
+              f"{age['age_p90_s']:.0f}s"
+              if age.get("age_p90_s") is not None else "—")
+    c4.metric("Median cadence",
+              f"{age['cadence_median_s']:.0f}s"
+              if age.get("cadence_median_s") is not None else "—")
+    st.caption(
+        f"Stale after {age.get('stale_after_s', 90):g}s; "
+        f"unknown-age (legacy-only) symbols: {age.get('unknown', 0)}. "
+        "Hot tier polls faster than baseline (S2.2 two-tier scheduler).")
+
+    st.markdown("#### Symbol history coverage (append-only)")
+    hist = q.get("symbol_history") or {}
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("History rows", f"{hist.get('rows', 0)}")
+    c2.metric("Symbols tracked", f"{hist.get('symbols', 0)}")
+    c3.metric("Present / absent",
+              f"{hist.get('present', 0)} / {hist.get('absent', 0)}")
+    c4.metric("Latest version", _fmt_ts(hist.get("last_valid_from_ts")))
+
     st.markdown("#### Duplicates (defensive; UNIQUE(symbol, ts) enforced)")
     st.dataframe(pd.DataFrame([
         {"table": t, "duplicates": v["duplicates"],
@@ -272,8 +301,20 @@ def page_detail() -> None:
     c3.metric("Mid", f"{book['mid']:.8g}" if book["mid"] else "—")
     c4.metric("Imbalance", f"{book['imbalance']:+.3f}"
               if book["imbalance"] is not None else "—")
-    st.caption(f"Snapshot age: {book['age_s']:.0f}s (book cadence ~22s/symbol "
-               "at 1 req/s over top-N; treat as lagging confirmation).")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Spread", f"{book['spread']:.8g}"
+              if book.get("spread") is not None else "—")
+    c2.metric("Spread (bps)", f"{book['spread_bps']:.1f}"
+              if book.get("spread_bps") is not None else "—")
+    c3.metric("Bid / ask depth",
+              f"{book['bid_depth']:.4g} / {book['ask_depth']:.4g}"
+              if book.get("bid_depth") is not None else "—")
+    c4.metric("Stale", "YES" if book.get("stale") else "no")
+    age_text = (f"{book['age_s']:.0f}s" if book.get("age_s") is not None
+                else "unknown (legacy request-start row)")
+    st.caption(f"Snapshot age: {age_text}; stale after "
+               f"{book.get('stale_after_s', 90):g}s. Hot symbols poll "
+               "faster than baseline; treat books as lagging confirmation.")
 
     levels = []
     for lv in book["bids"]:
