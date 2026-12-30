@@ -124,6 +124,13 @@ class Storage:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=5000")
+        # Keep the WAL small so crash/restart recovery (which scans the
+        # WAL to rebuild its index before the first query can run) stays
+        # fast on a multi-GB DB; the collector also checkpoints PASSIVE
+        # periodically. cache_size is KiB when negative (32 MiB here).
+        self.conn.execute("PRAGMA wal_autocheckpoint=256")
+        self.conn.execute("PRAGMA journal_size_limit=16777216")
+        self.conn.execute("PRAGMA cache_size=-32768")
         # Schema setup/migrations write; on a collector restart they can
         # collide with a running aggregation. All steps are idempotent,
         # so retry the whole setup on lock contention (rollback first)
@@ -187,8 +194,17 @@ class Storage:
             "present INTEGER NOT NULL DEFAULT 1, "
             "quality TEXT NOT NULL DEFAULT 'observed', "
             "source TEXT NOT NULL DEFAULT 'instrument')")
+        # Loose index scan, not SELECT DISTINCT: history can hold
+        # millions of rows after months of refreshes (see
+        # _latest_symbol_history), and this runs on every startup.
         known = {r[0] for r in self.conn.execute(
-            "SELECT DISTINCT symbol FROM symbol_history")}
+            "WITH RECURSIVE syms(symbol) AS ("
+            "  SELECT MIN(symbol) FROM symbol_history"
+            "  UNION ALL"
+            "  SELECT (SELECT MIN(symbol) FROM symbol_history"
+            "          WHERE symbol > syms.symbol)"
+            "  FROM syms WHERE symbol IS NOT NULL"
+            ") SELECT symbol FROM syms WHERE symbol IS NOT NULL")}
         now_ms = int(time.time() * 1000)
         seed_rows = []
         for row in self.conn.execute(
@@ -220,10 +236,26 @@ class Storage:
                 "present, quality, source) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", seed_rows)
 
+    # Predicate identifying a sanity-invalid book row. The partial index
+    # below uses the identical predicate so the migration UPDATE touches
+    # only invalid rows instead of scanning the whole (payload-carrying)
+    # orderbook table on every startup.
+    _INVALID_BOOK_PREDICATE = (
+        "is_valid=1 AND (best_bid IS NULL OR best_ask IS NULL "
+        "OR best_bid<=0 OR best_ask<=0 OR best_bid>=best_ask)")
+
     def _migrate_orderbook_is_valid(self) -> None:
         """One-time migration for DBs created before the order-book parsing
         bug was found: add is_valid and mark legacy rows with NULL/sane-check
-        violations as invalid (is_valid=0). Rows are NEVER deleted."""
+        violations as invalid (is_valid=0). Rows are NEVER deleted.
+
+        The UPDATE runs on every startup (a crash between ADD COLUMN and
+        UPDATE must still converge), but through a partial index over
+        exactly the invalid rows: on a healthy DB it matches zero rows
+        and costs an index probe, not a full table scan. Building that
+        index scans the table once, on the first startup after upgrade —
+        the same scan the old unconditional UPDATE did every startup.
+        Already-invalid rows (is_valid=0) are never rewritten."""
         cols = [r[1] for r in self.conn.execute(
             "PRAGMA table_info(lbank_orderbook)").fetchall()]
         if "is_valid" not in cols:
@@ -231,9 +263,11 @@ class Storage:
                 "ALTER TABLE lbank_orderbook "
                 "ADD COLUMN is_valid INTEGER NOT NULL DEFAULT 1")
         self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_lbank_orderbook_invalid "
+            f"ON lbank_orderbook(is_valid) WHERE {self._INVALID_BOOK_PREDICATE}")
+        self.conn.execute(
             "UPDATE lbank_orderbook SET is_valid=0 "
-            "WHERE best_bid IS NULL OR best_ask IS NULL OR best_bid<=0 "
-            "OR best_ask<=0 OR best_bid>=best_ask")
+            f"WHERE {self._INVALID_BOOK_PREDICATE}")
 
     def _migrate_timestamp_columns(self) -> None:
         """S2.0: split request/recv timestamps. Legacy rows keep their
@@ -375,6 +409,17 @@ class Storage:
         (market rows + quality metrics) in a single transaction."""
         return self._write_txn()
 
+    def checkpoint_passive(self) -> None:
+        """Best-effort WAL checkpoint: copies committed frames into the
+        main DB file without blocking readers/writers, keeping the WAL
+        (and therefore restart recovery time) bounded. Never raises."""
+        if self.read_only:
+            return
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        except Exception:  # noqa: BLE001 - checkpoint is housekeeping
+            pass
+
     def close(self) -> None:
         self.conn.close()
 
@@ -395,21 +440,36 @@ class Storage:
         )
 
     def _latest_symbol_history(self) -> dict[str, tuple]:
-        """Latest history metadata tuple per symbol (bounded by symbols)."""
+        """Latest history metadata tuple per symbol (bounded by symbols).
+
+        Loose index scan (skip-scan) over
+        idx_symbol_history_symbol_valid (symbol, valid_from_ts DESC,
+        id DESC): jump symbol to symbol and read each symbol's newest
+        row from the index endpoint. A GROUP BY over symbol_history
+        scans every history row, and history grows by one row per
+        symbol per refresh whenever price limits move — after months
+        that scan would dominate every symbol refresh. Latest means
+        max valid_from_ts, ties broken by max id, exactly as before."""
         if not self._table_exists("symbol_history"):
             return {}
         rows = self.conn.execute(
+            "WITH RECURSIVE syms(symbol) AS ("
+            "  SELECT MIN(symbol) FROM symbol_history"
+            "  UNION ALL"
+            "  SELECT (SELECT MIN(symbol) FROM symbol_history"
+            "          WHERE symbol > syms.symbol)"
+            "  FROM syms WHERE symbol IS NOT NULL"
+            ") "
             "SELECT h.symbol, h.base, h.category, h.multiplier, "
             "h.price_tick, h.volume_tick, h.min_order_volume, "
             "h.max_order_volume, h.min_order_cost, h.max_leverage, "
             "h.price_limit_upper, h.price_limit_lower, h.need_suspend, "
-            "h.instrument_status, h.present FROM symbol_history h "
-            "JOIN (SELECT symbol, MAX(valid_from_ts) AS latest "
-            "      FROM symbol_history GROUP BY symbol) t "
-            "  ON t.symbol = h.symbol AND h.valid_from_ts = t.latest "
-            "WHERE h.id = (SELECT MAX(id) FROM symbol_history "
-            "              WHERE symbol = h.symbol "
-            "                AND valid_from_ts = h.valid_from_ts)").fetchall()
+            "h.instrument_status, h.present FROM syms "
+            "JOIN symbol_history h ON h.id = ("
+            "  SELECT id FROM symbol_history"
+            "  WHERE symbol = syms.symbol"
+            "  ORDER BY valid_from_ts DESC, id DESC LIMIT 1) "
+            "WHERE syms.symbol IS NOT NULL").fetchall()
         return {r[0]: tuple(r[1:]) for r in rows}
 
     def save_symbols(

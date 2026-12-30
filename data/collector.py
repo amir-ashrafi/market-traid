@@ -112,11 +112,17 @@ class Collector:
         self._latest_market: dict[str, MarketSnapshot] = {}
         self._prev_market: dict[str, MarketSnapshot] = {}
         # incremental gap detection: O(new rows) per cycle, seeded once
-        # from MAX(ts) per symbol (bounded by symbol count, not history)
+        # via loose index scan (bounded by symbol count, not history;
+        # see IncrementalGapTracker.seed)
+        _seed_started = time.monotonic()
         self._gap_tracker = IncrementalGapTracker()
         self._gap_tracker.seed(storage.conn, "lbank_market")
         self._gap_tracker.seed(storage.conn, "lbank_orderbook",
                                valid_only=True)
+        log.info("startup: gap tracker seeded (%d symbols) in %.2fs",
+                 self._gap_tracker.tracked_symbols,
+                 time.monotonic() - _seed_started)
+        self._last_checkpoint_mono = time.monotonic()
         self._legacy_retention_warned = False
         # external service state (S2.1)
         self._external_lock = asyncio.Lock()
@@ -135,7 +141,10 @@ class Collector:
         if settings.shadow_enable or settings.paper_enabled:
             signals_path = settings.signals_db_path or str(
                 storage.path.with_name("signals.db"))
+            _store_started = time.monotonic()
             self._shadow_store = SignalsStore(signals_path)
+            log.info("startup: signals store ready in %.2fs",
+                     time.monotonic() - _store_started)
             ml_predictor = None
             if settings.ml_enable:
                 # ML shadow logging only (stage 6). A missing/invalid
@@ -754,6 +763,15 @@ class Collector:
         except Exception as exc:  # noqa: BLE001 - bookkeeping isolation
             log.warning("quality cycle failed (continuing): %s",
                         fmt_exc(exc))
+        # Bound WAL growth (restart recovery scans the WAL before the
+        # first query): PASSIVE checkpoint at most once a minute. It
+        # never blocks readers/writers and is best-effort housekeeping.
+        now_mono = time.monotonic()
+        if now_mono - self._last_checkpoint_mono >= 60.0:
+            self._last_checkpoint_mono = now_mono
+            self.storage.checkpoint_passive()
+            if self._shadow_store is not None:
+                self._shadow_store.checkpoint_passive()
 
     def _quality_cycle_inner(
             self, now_ms: int,
@@ -825,10 +843,16 @@ class Collector:
         return stats
 
     async def _market_loop(self) -> None:
+        first_poll = True
         while True:
             started = time.monotonic()
             try:
                 await self.poll_market()
+                if first_poll:
+                    first_poll = False
+                    log.info("startup: first market poll stored %.2fs "
+                             "after loop start",
+                             time.monotonic() - started)
                 self._quality_cycle()
                 _best_effort("cycle health", self.storage.save_health,
                              "lbank.cycle", "ok", "heartbeat")
@@ -844,12 +868,47 @@ class Collector:
             elapsed = time.monotonic() - started
             await asyncio.sleep(max(0.0, self.settings.market_interval_s - elapsed))
 
+    async def _initial_symbol_refresh(self) -> None:
+        """First universe refresh after startup, in the background.
+
+        A restart can collide with a running aggregation holding the
+        write lock, so retry a few times on lock errors. Any failure
+        is logged and left to the periodic loop: market/book collection
+        must never wait for (or die with) the instrument refresh — the
+        bulk market poll needs no universe, the book scheduler seeds
+        from the latest stored batch, and shadow categories fall back
+        to classify() until refresh sets them (identical mapping)."""
+        for attempt in range(1, 6):
+            try:
+                await self.refresh_symbols()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if is_lock_error(exc) and attempt < 5:
+                    log.warning("initial symbol refresh locked "
+                                "(attempt %d/5), retrying: %s",
+                                attempt, fmt_exc(exc))
+                    await asyncio.sleep(min(2.0 * attempt, 10.0))
+                    continue
+                log.error("initial symbol refresh failed; collecting "
+                          "without a universe until the periodic "
+                          "refresh succeeds: %s", fmt_exc(exc))
+                _best_effort("symbols health", self.storage.save_health,
+                             "lbank.symbols", "error", fmt_exc(exc)[:400])
+                return
+
     async def _symbol_refresh_loop(self) -> None:
-        """Periodic instrument refresh (S2.2). The initial refresh is
-        done by run_forever; this loop only handles later refreshes.
-        Failures keep the previous universe and retry next cadence."""
+        """Initial + periodic instrument refresh (S2.2). Failures keep
+        the previous universe and retry next cadence."""
+        await self._initial_symbol_refresh()
         while True:
-            await asyncio.sleep(self.settings.symbol_refresh_interval_s)
+            # Until a universe is loaded (initial refresh failed), retry
+            # every minute instead of waiting the full refresh interval;
+            # collection continues meanwhile either way.
+            await asyncio.sleep(
+                self.settings.symbol_refresh_interval_s if self.symbols
+                else min(60.0, self.settings.symbol_refresh_interval_s))
             try:
                 await self.refresh_symbols()
                 _best_effort("symbols health", self.storage.save_health,
@@ -927,23 +986,12 @@ class Collector:
         """Market + book + symbol-refresh loops, plus the independent
         external service task when enabled. Cancellation (Ctrl-C / task
         cancel) stops all loops cleanly; a crashing loop cancels the rest
-        instead of leaving a half-running collector."""
-        # Initial universe refresh: a restart can collide with a
-        # running aggregation holding the write lock. Storage already
-        # retries internally; retry the refresh itself a few times on
-        # lock errors rather than exiting before any loop starts
-        # (which turned transient locks into multi-minute gaps).
-        for attempt in range(1, 6):
-            try:
-                await self.refresh_symbols()
-                break
-            except Exception as exc:  # noqa: BLE001
-                if not is_lock_error(exc) or attempt == 5:
-                    raise
-                log.warning("initial symbol refresh locked "
-                            "(attempt %d/5), retrying: %s",
-                            attempt, fmt_exc(exc))
-                await asyncio.sleep(min(2.0 * attempt, 10.0))
+        instead of leaving a half-running collector.
+
+        Market/book loops start IMMEDIATELY: the initial instrument
+        refresh runs inside the symbol task (see
+        _initial_symbol_refresh) so a slow/locked refresh can no longer
+        delay the first market poll after a restart."""
         self._symbol_task = asyncio.create_task(
             self._symbol_refresh_loop(), name="symbols")
         tasks = [asyncio.create_task(self._market_loop(), name="market"),
@@ -967,7 +1015,10 @@ async def build_collector(settings: Optional[Settings] = None) -> Collector:
     """Wires real clients. Network only on .run_* — never at import time."""
     s = settings or get_settings()
     s.assert_safe_mode()
+    _storage_started = time.monotonic()
     storage = Storage(s.db_path)
+    log.info("startup: market storage ready in %.2fs",
+             time.monotonic() - _storage_started)
     lbank = LBankClient(s)
     bybit = BybitSource(s) if s.external_enable else None
     binance = BinanceSource(s) if s.external_enable else None

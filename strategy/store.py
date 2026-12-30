@@ -199,6 +199,11 @@ class SignalsStore:
         if self.path != ":memory:":
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
+            # Bound WAL size so restart recovery stays fast (see
+            # data/storage.py); collector checkpoints PASSIVE periodically.
+            self.conn.execute("PRAGMA wal_autocheckpoint=256")
+            self.conn.execute("PRAGMA journal_size_limit=16777216")
+            self.conn.execute("PRAGMA cache_size=-32768")
         self.conn.execute("PRAGMA busy_timeout=5000")
         # Idempotent schema setup with lock retry: a collector restart
         # must not die if another process briefly holds the write lock.
@@ -214,6 +219,15 @@ class SignalsStore:
 
     def _commit(self) -> None:
         commit_with_retry(self.conn, what="signals store")
+
+    def checkpoint_passive(self) -> None:
+        """Best-effort WAL checkpoint (see Storage.checkpoint_passive)."""
+        if self.path == ":memory:":
+            return
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        except Exception:  # noqa: BLE001 - checkpoint is housekeeping
+            pass
 
     def close(self) -> None:
         self.conn.close()

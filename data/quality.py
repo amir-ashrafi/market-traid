@@ -181,9 +181,9 @@ class IncrementalGapTracker:
     """Per-cycle gap detection with O(new rows) cost, independent of how
     much history the DB holds (S2.0).
 
-    State is one last-seen timestamp per (table, symbol), seeded once from
-    ``MAX(ts) GROUP BY symbol`` (index-backed, O(symbols)). Each observed
-    row is compared with the previous row for its symbol; gaps larger than
+    State is one last-seen timestamp per (table, symbol), seeded once via
+    a loose index scan (skip-scan, O(symbols x log rows); see seed()).
+    Each observed row is compared with the previous row for its symbol; gaps larger than
     ``multiplier x expected_interval`` are counted. Full-history gap
     analysis remains in detect_gaps()/report.py; the tracker only reports
     gaps observed since it was seeded.
@@ -195,12 +195,35 @@ class IncrementalGapTracker:
         self._worst_gap_s: dict[str, float] = {}
 
     def seed(self, conn, table: str, valid_only: bool = False) -> None:
-        """Load last-seen ts per symbol. Bounded by symbol count, not rows."""
+        """Load last-seen ts per symbol. Bounded by symbol count, not rows.
+
+        A plain ``GROUP BY symbol`` makes SQLite scan the whole
+        (symbol, ts) covering index — every stored row — which on a
+        multi-GB DB with a cold page cache delayed the first market
+        poll by minutes after each restart. The recursive CTE below is
+        a loose index scan (skip-scan): it jumps from symbol to symbol
+        through the same index and reads each symbol's MAX(ts) from the
+        index endpoint, so cost is O(symbols x log rows) and the result
+        is identical. For valid_only the partial
+        idx_lbank_orderbook_valid_symbol_ts index serves both steps."""
         if table not in GAP_TABLES:
             raise ValueError(f"table must be one of {GAP_TABLES}")
-        where = "WHERE is_valid=1" if valid_only else ""
-        for symbol, max_ts in conn.execute(
-                f"SELECT symbol, MAX(ts) FROM {table} {where} GROUP BY symbol"):
+        cond = "is_valid=1" if valid_only else "1=1"
+        rows = conn.execute(
+            f"""
+            WITH RECURSIVE syms(symbol) AS (
+                SELECT MIN(symbol) FROM {table} WHERE {cond}
+                UNION ALL
+                SELECT (SELECT MIN(symbol) FROM {table}
+                        WHERE symbol > syms.symbol AND {cond})
+                FROM syms WHERE symbol IS NOT NULL
+            )
+            SELECT symbol,
+                   (SELECT MAX(ts) FROM {table}
+                    WHERE symbol = syms.symbol AND {cond})
+            FROM syms WHERE symbol IS NOT NULL
+            """)
+        for symbol, max_ts in rows:
             if max_ts is not None:
                 self._last_ts[(table, symbol)] = int(max_ts)
 
