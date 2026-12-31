@@ -1,0 +1,8 @@
+{
+  "version": "criteria-v1",
+  "min_labeled_train": 500,
+  "min_placebo_percentile": 95.0,
+  "bootstrap_ci_low_bps_gt": 0.0,
+  "max_fee_share": 0.5,
+  "median_net_above_cost_baseline": true
+}

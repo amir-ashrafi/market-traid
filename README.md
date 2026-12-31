@@ -56,6 +56,12 @@ cp .env.example .env   # optional; defaults are safe (external disabled)
 .venv/bin/python paper.py release-kill --signals-db data/signals.db
 # Enable in collector with PAPER_ENABLE=true or TRADING_MODE=paper.
 
+# Signal labeling factory (improvement Stage 1, offline; sources read-only,
+# labels in their own DB, idempotent re-runs):
+.venv/bin/python label.py run --signals-db data/signals.db \
+    --bot-db data/bot.db --labels-db data/labels.db
+.venv/bin/python label.py summary --labels-db data/labels.db
+
 # Read-only dashboard (data health only; no trading controls, no live calls):
 .venv/bin/pip install streamlit       # if missing
 .venv/bin/streamlit run dashboard/app.py
@@ -499,6 +505,49 @@ trade-only key permissions (withdrawals/transfers disabled).
    stop conditions (daily loss, unexpected fill/fee) agreed in
    advance.
 
+## Signal labeling factory (improvement Stage 1)
+
+Only risk-approved shadow positions ever produced closed outcomes, so
+calibration/ML were starved (43 outcomes from ~70k signals) and the
+sample was selection-biased by the 3-position cap and risk vetoes.
+`strategy/labeling.py` + `label.py` label **every** signal — approved,
+vetoed and cost-rejected — offline from collected data:
+
+- Entry = first recv-stamped snapshot after the decision; horizons
+  1/5/15/60 min, each with net return, MFE/MAE and a TP/SL/timeout
+  outcome from the signal's own stop/target distances (SL-first).
+- A data gap inside a horizon ⇒ `unknown` (reason counted, never
+  interpolated); horizon not yet elapsed ⇒ `pending`, re-evaluated on
+  the next run. Re-runs are idempotent; final labels are kept.
+- Conservative depth-walking cost model: fills walk order-book levels
+  (VWAP) when a fresh book exists; insufficient visible depth ⇒
+  `unfilled`, never a forced fill. No fresh book ⇒ pessimistic
+  half-spread fallback, flagged in `cost_quality`. Costs are stored
+  decomposed: `net = gross − slippage_estimate − fee_paid −
+  funding_paid` (fractions of entry notional; `--notional` sizes the
+  depth walk). Fee rates remain the unconfirmed shadow defaults and
+  book volumes are assumed base-asset quantities.
+- Sources (`signals.db`, `bot.db`) are opened read-only; labels live
+  in a separate `labels.db` (`signal_labels`, `label_runs`) and never
+  overwrite signals, outcomes or paper tables. Losers are labeled and
+  reported exactly like winners. Overlapping labels from clustered
+  signals are **not** independent samples — see the planned
+  baselines/block-bootstrap stage before drawing edge conclusions.
+- ML-friendly columns (one row per signal-horizon): `category`,
+  `liquidity_tier` (placeholder `unassigned` until the tiering stage),
+  `feature_snapshot_hash` + `feature_schema_version` (stable reference
+  to the decision-time snapshot; join `signals.features_json` by
+  `signal_id`), direction-normalized `net/gross_return_bps`,
+  `fee_bps`, `slippage_bps_cost`, `funding_bps`, `mfe_bps`, `mae_bps`,
+  `r_multiple` (net / stop distance), `time_to_exit_s`,
+  `time_to_tp_s`/`time_to_sl_s`, exit `outcome`, `gap_flag`,
+  `unknown_flag`, pre-decision market context `btc_ret_15m_bps` /
+  `btc_vol_60m_bps`, and `label_known_ts` (exit time; horizon end for
+  unknown; NULL while pending) for purged/embargoed splits. The
+  `ml_signal_labels` view exposes exactly these ML columns (no
+  post-decision feature leakage); `label.py export --format csv`
+  (parquet only if pyarrow happens to be installed) dumps it.
+
 ## Order-book resolution limit (read before using pump/dump signals)
 
 At the mandated 1 req/s sequential pacing, S2.2 defaults refresh hot
@@ -563,3 +612,117 @@ snapshot with depth chart, imbalance, spread/depth, and stale flag);
 external reference status. All
 order-book views use `is_valid=1` rows only, and external OI is labeled
 "external reference — NOT LBank data" and shown as disabled/not live-verified.
+
+## Signal-family audit (improvement Stage 2)
+
+`strategy/audit.py` + `audit.py` audit Stage 1 labels per
+hypothesis/direction/horizon family: n labeled/unknown/pending/
+unfilled, median/mean net bps, win rate, fee share, median
+MFE/MAE and the 1/5/15/60-minute decay curve — losers, vetoed and
+cost-rejected signals included. Each family also gets a time-shift
+placebo percentile (labels replaced by random circular time-offset
+labels from the same symbol/horizon/direction pool; a label-pool
+approximation, not re-labeling at shifted times), a UTC-day block
+bootstrap CI for median net, and a cost-only random-entry baseline
+(gross = 0, net = minus modeled costs).
+
+The last 20% of labels by decision time are holdout, reported
+separately; acceptance criteria in `audit_criteria.json`
+(pre-registered: n>=500 train labels, placebo percentile >=95,
+bootstrap CI lower bound >0 bps, fee share <50%, median net above
+cost baseline) are evaluated mechanically on the train split as
+PASS/FAIL per family. Every run is appended to the `audit_variants`
+registry (config + criteria hashes), which also counts holdout
+inspections and warns on repeats, so variant fishing and selective
+reporting stay visible. All randomness is seeded/deterministic;
+labels are read read-only and the only writes are registry rows.
+
+```bash
+.venv/bin/python audit.py run --labels-db data/labels.db
+.venv/bin/python audit.py registry --labels-db data/labels.db
+.venv/bin/python audit.py criteria
+```
+
+## Liquidity tiers + signal clustering (improvement Stage 3)
+
+`strategy/tiers.py` + `tiers.py` assign each symbol a deterministic
+liquidity tier 1/2/3 over a stated window from median spread bps,
+near-mid book depth (USD), 24h turnover, market gap rate and book
+staleness (`book_agg_1m`/`market_bars_1m` aggregates when present,
+raw snapshots otherwise; sources read read-only, writes only to
+the tiers DB). Thresholds are absolute and stored with each run
+(tier 1: spread <=5 bps, depth >=$50k, turnover >=$1M, gap rate
+<=5%, stale <=20%; tier 2: <=20 bps, >=$5k, >=$100k, <=20%,
+<=50%; else tier 3; no book data = tier 3, never dropped). This
+is a prioritisation heuristic, not a validated edge claim;
+aggregate depth is approximate USD (median base-qty depth x
+median price).
+
+Overlapping signals (same symbol + direction, chained gaps
+<=15 min by default) are clustered into events with deterministic
+ids `symbol|direction|start_ts`, first signal as representative,
+stored as `signal_clusters` + `signal_cluster_map`. The Stage 2
+audit can then bootstrap by event cluster instead of UTC day:
+`audit.py run --labels-db data/labels.db --cluster-db data/tiers.db`
+(default remains day blocks, backward compatible).
+
+```bash
+.venv/bin/python tiers.py compute --bot-db /tmp/bot-copy.db --out-db data/tiers.db --window-days 3
+.venv/bin/python tiers.py cluster --signals-db data/signals.db --out-db data/tiers.db --window-min 15
+.venv/bin/python tiers.py show --out-db data/tiers.db
+```
+
+## Microstructure features (micro-v1) + LBank field verification
+
+`docs/lbank-field-verification.md` records offline repo evidence:
+`fundingRate`/`positionFeeRate`/`positionFeeTime` are verified in real
+`marketData` payloads; there is **no OI field** in LBank marketData and
+no verified public trades stream / futures WebSocket (external claims
+to the contrary are unverified). `oi_available=False` for LBank-native
+data.
+
+`strategy/microstructure.py` computes snapshot-approximation features
+(`micro_v1_*`: Cont-style best/depth-weighted OFI, microprice deviation
+bps, top1/top5 imbalance + change, wall persistence/erosion, spread
+dynamics, normalized book delta) from consecutive order-book snapshots
+at or before a decision timestamp only (lookahead-guarded). These are
+**not CVD/aggressor flow**. Stale/gap/invalid books yield `None` plus
+quality flags, never fabricated values.
+
+## Gap effect, coverage + veto audit (improvement Stage 5)
+
+`strategy/gaps.py` + `gaps.py` measure what data gaps do instead of
+only deleting them. Coverage is reported per UTC day, liquidity tier
+and horizon (labeled / gap-unknown / pending / unfilled rates, outcome
+rate); with a bot.db *copy* carrying `market_bars_1m`/`book_agg_1m`
+aggregates it adds real cadence estimate, aggregate gap-bar rate and
+sample-weighted book valid fraction (`1 - stale_fraction`). Gap-adjacent
+labels (gap-unknown, or a labeled horizon whose largest poll gap
+exceeded 15s) are compared with non-gap labels on BTC-vol proxy,
+slippage, direction mix and median net; a bias flag fires when gap
+periods skew high-volatility, i.e. deleting them would bias the
+retained sample calm. Inverse-propensity sample weights by vol bucket
+(propensity = labeled / (labeled + gap-unknown), Hajek-normalised,
+capped at 5) are stored in a separate `signal_sample_weights` table;
+the default weight is exactly 1.0 and weights are opt-in analysis
+aids, never applied silently. A synthetic gap-injection helper masks
+intervals from a continuous series and reports mean/median shift.
+
+Risk-manager vetoes are mapped from existing raw reason codes onto a
+structured `VetoReason` enum (unknown codes -> `other`, raw preserved;
+primary reason = triggering code, appended last by `risk.py`;
+cost-rejected signals map to `cost_gate`). The counterfactual veto
+audit joins Stage 1 labels of vetoed signals per reason (n, median net
+bps, win rate, fee share of gross, per horizon). It assumes fills at
+labeled modeled cost with no slot contention — an upper-bound
+diagnostic. It changes no risk config; any cap change (e.g. max
+concurrent 3 -> 5) stays replay-only and owner-approved. All sources
+are read read-only; run on DB copies, never the live collector DBs.
+
+```bash
+.venv/bin/python gaps.py run --labels-db data/labels.db \
+    --signals-db /tmp/signals-copy.db --tiers-db data/tiers.db \
+    --bot-db /tmp/bot-copy.db --weights-db data/gaps.db
+.venv/bin/python gaps.py veto --labels-db data/labels.db \
+    --signals-db /tmp/signals-copy.db
+```
